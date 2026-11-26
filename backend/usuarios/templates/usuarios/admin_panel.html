@@ -1,4 +1,5 @@
 {% extends "usuarios/base.html" %}
+{% load static %}
 {% block title %}Panel de administración · Gestión del restaurante{% endblock %}
 {% block page_name %}admin{% endblock %}
 {% block content %}
@@ -26,6 +27,34 @@
         </div>
     </section>
     <div id="page-message" class="message" role="alert" aria-live="polite" hidden></div>
+    <section class="history-panel" aria-labelledby="history-title">
+        <h2 id="history-title">Historial de recaudación</h2>
+        <p class="intro">Consulta de solo lectura por fecha de apertura en el horario del restaurante.</p>
+        <form id="history-filter" class="history-filters">
+            <label for="history-date">Fecha <input id="history-date" type="date" name="fecha" required></label>
+            <button class="button button-primary" type="submit">Consultar</button>
+        </form>
+        <section class="history-section" aria-labelledby="history-TURNO_1-title">
+            <h3 id="history-TURNO_1-title">TURNO 1 — Mañana</h3>
+            <p id="history-TURNO_1-message" class="message" role="status" hidden></p>
+            <div id="history-TURNO_1-list" class="history-list"></div>
+            <div class="history-pagination">
+                <button id="history-TURNO_1-prev" class="button button-quiet" type="button" disabled>Anterior</button>
+                <span id="history-TURNO_1-page"></span>
+                <button id="history-TURNO_1-next" class="button button-quiet" type="button" disabled>Siguiente</button>
+            </div>
+        </section>
+        <section class="history-section" aria-labelledby="history-TURNO_2-title">
+            <h3 id="history-TURNO_2-title">TURNO 2 — Tarde/noche</h3>
+            <p id="history-TURNO_2-message" class="message" role="status" hidden></p>
+            <div id="history-TURNO_2-list" class="history-list"></div>
+            <div class="history-pagination">
+                <button id="history-TURNO_2-prev" class="button button-quiet" type="button" disabled>Anterior</button>
+                <span id="history-TURNO_2-page"></span>
+                <button id="history-TURNO_2-next" class="button button-quiet" type="button" disabled>Siguiente</button>
+            </div>
+        </section>
+    </section>
     <nav aria-label="Secciones de administración">
         <ul class="admin-sections">
             <li class="admin-section" id="admin-ventas-cobros">
@@ -56,4 +85,5 @@
         </ul>
     </nav>
 </main>
+<script src="{% static 'usuarios/historial.js' %}?v={{ STATIC_ASSET_VERSION|urlencode }}" defer></script>
 {% endblock %}

@@ -1,8 +1,16 @@
 
 from django.urls import path
 
+from .historial import (
+    HistorialCierreDetailView,
+    HistorialCierresListView,
+    HistorialTurnoDetailView,
+    HistorialTurnosListView,
+)
 from .views import (
     AbrirTurnoView,
+    CierreRecaudacionMozoView,
+    CierreGeneralView,
     TurnoActualView,
     PedidoCreateView,
     PedidoPorMesaCreateView,
@@ -35,8 +43,18 @@ urlpatterns = [
     ),
     
     path("mesas/", MesaListView.as_view(), name="mesa-list"),
+    path("historial/turnos/", HistorialTurnosListView.as_view(), name="historial-turnos"),
+    path("historial/turnos/<int:pk>/", HistorialTurnoDetailView.as_view(), name="historial-turno"),
+    path("historial/cierres/", HistorialCierresListView.as_view(), name="historial-cierres"),
+    path("historial/cierres/<int:pk>/", HistorialCierreDetailView.as_view(), name="historial-cierre"),
     path("turnos/", AbrirTurnoView.as_view(), name="turno-abrir"),
     path("turnos/actual/", TurnoActualView.as_view(), name="turno-actual"),
+    path("turnos/<int:pk>/cierre/", CierreGeneralView.as_view(), name="turno-cierre-general"),
+    path(
+        "turnos/recaudacion/",
+        CierreRecaudacionMozoView.as_view(),
+        name="turno-recaudacion-mozo",
+    ),
     path(
         "mesas/cargas/",
         PedidoPorMesaCreateView.as_view(),

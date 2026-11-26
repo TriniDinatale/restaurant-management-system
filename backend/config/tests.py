@@ -114,6 +114,7 @@ class WebInterfaceAccessTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, "usuarios/admin_panel.html")
         self.assertContains(response, "Panel de administración")
+        self.assertContains(response, "Historial de recaudación")
         self.assertContains(response, 'id="user-label"')
         self.assertContains(response, 'id="logout-button"')
         for section in [
@@ -220,7 +221,17 @@ class ShiftPanelWebTests(TestCase):
             "Abrir turno",
         ]:
             self.assertContains(response, fragment)
-        self.assertNotContains(response, "Cerrar turno")
+        for fragment in [
+            'id="shift-close"',
+            'id="shift-close-submit"',
+            'id="shift-total-EFECTIVO"',
+            'id="shift-total-TRANSFERENCIA"',
+            'id="shift-total-TARJETA"',
+            'id="shift-total-general"',
+        ]:
+            self.assertContains(response, fragment)
+        for medio in ["EFECTIVO", "TRANSFERENCIA", "TARJETA"]:
+            self.assertNotContains(response, f'id="shift-declared-{medio}"')
 
         for user in [self.mozo, self.barra_otro_sector]:
             with self.subTest(user=user.username):
@@ -229,3 +240,25 @@ class ShiftPanelWebTests(TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertNotContains(response, 'id="shift-panel"')
                 self.assertNotContains(response, 'id="shift-open-form"')
+
+    def test_revenue_close_section_only_for_barra_sector(self):
+        self.client.force_login(self.barra_user)
+        response = self.client.get(reverse("web-mesas"))
+        for fragment in [
+            'id="bar-revenue-close"',
+            "Cierre de recaudación",
+            'id="bar-revenue-waiter"',
+            'id="bar-revenue-expected-EFECTIVO"',
+            'id="bar-revenue-expected-TRANSFERENCIA"',
+            'id="bar-revenue-expected-TARJETA"',
+            'id="bar-revenue-submit"',
+        ]:
+            with self.subTest(fragment=fragment):
+                self.assertContains(response, fragment)
+
+        for user in [self.mozo, self.barra_otro_sector]:
+            with self.subTest(user=user.username):
+                self.client.force_login(user)
+                response = self.client.get(reverse("web-mesas"))
+                self.assertNotContains(response, 'id="bar-revenue-close"')
+                self.assertNotContains(response, "Cierre de recaudación")

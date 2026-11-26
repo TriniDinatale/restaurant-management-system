@@ -18,6 +18,8 @@ const API = {
     cargasBarra: "/api/pedidos/barra/cargas/",
     turnos: "/api/pedidos/turnos/",
     turnoActual: "/api/pedidos/turnos/actual/",
+    cierreGeneral: (id) => `/api/pedidos/turnos/${id}/cierre/`,
+    cierreRecaudacionMozo: "/api/pedidos/turnos/recaudacion/",
     consumoCuenta: (cuentaId) => `/api/pedidos/cuentas/${cuentaId}/consumo/`,
     cobrarCuenta: (cuentaId) => `/api/pedidos/cuentas/${cuentaId}/cobrar/`,
     cancelacionesCuenta: (cuentaId, detalleId) =>
@@ -71,9 +73,37 @@ const SHIFT_TYPE_LABELS = {
     TURNO_2: "Turno 2 — Tarde/Noche",
 };
 
+const REVENUE_PAYMENT_METHODS = ["EFECTIVO", "TRANSFERENCIA", "TARJETA"];
+const REVENUE_CLOSE_STATUS_LABELS = {
+    BLOQUEADO: "Bloqueado",
+    CONFIRMADO: "Confirmado",
+    NO_REQUIERE_CIERRE: "No requiere cierre",
+    PENDIENTE: "Pendiente",
+};
+
 let shiftOpenOperation = null;
 let shiftOpenPending = false;
 let shiftMessageIsError = false;
+let shiftStatusError = false;
+let shiftCloseTurnId = null;
+let shiftCloseSummary = null;
+let shiftCloseLoading = false;
+let shiftCloseRefreshAgain = false;
+let shiftCloseError = false;
+let shiftClosePending = false;
+let shiftCloseGeneration = 0;
+let revenueCloseOperation = null;
+let revenueClosePending = false;
+let revenueCloseChecking = false;
+let revenueCloseUncertain = false;
+let revenueCloseTurn = null;
+let revenueCloseWaiters = [];
+let revenueCloseSummary = null;
+let revenueCloseSelectedId = "";
+let revenueCloseDetailGeneration = 0;
+let revenueCloseInputsTouched = false;
+let revenueCloseAmountError = false;
+const panelMessageTimers = new Map();
 
 let csrfToken = "";
 let currentUser = null;
@@ -679,6 +709,50 @@ function formatMoney(value) {
         style: "currency",
         currency: "ARS",
     }).format(amount);
+}
+
+function parseRevenueMoneyCents(value, allowNegative = false) {
+    const normalized = String(value).trim().replace(",", ".");
+    const match = normalized.match(
+        allowNegative
+            ? /^(-?)(0|[1-9]\d{0,9})(?:\.(\d{1,2}))?$/
+            : /^(0|[1-9]\d{0,9})(?:\.(\d{1,2}))?$/,
+    );
+    if (!match) return null;
+    const negative = allowNegative && match[1] === "-";
+    const whole = BigInt(allowNegative ? match[2] : match[1]);
+    const fraction = (allowNegative ? match[3] : match[2]) || "";
+    const cents = whole * 100n + BigInt(fraction.padEnd(2, "0") || "0");
+    if (cents > 999999999999n) return null;
+    return negative ? -cents : cents;
+}
+
+function centsToRevenueMoney(cents) {
+    const negative = cents < 0n;
+    const absolute = negative ? -cents : cents;
+    const whole = absolute / 100n;
+    const fraction = String(absolute % 100n).padStart(2, "0");
+    return `${negative ? "-" : ""}${whole}.${fraction}`;
+}
+
+function formatRevenueCents(cents) {
+    const negative = cents < 0n;
+    const absolute = negative ? -cents : cents;
+    const integer = new Intl.NumberFormat("es-AR", {
+        maximumFractionDigits: 0,
+    }).format(absolute / 100n);
+    const fraction = String(absolute % 100n).padStart(2, "0");
+    const currencyParts = new Intl.NumberFormat("es-AR", {
+        style: "currency",
+        currency: "ARS",
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+    }).formatToParts(negative ? -1 : 0);
+    return currencyParts.map((part) => {
+        if (part.type === "integer") return integer;
+        if (part.type === "fraction") return fraction;
+        return part.value;
+    }).join("");
 }
 
 function moneyToCents(value) {
@@ -3139,13 +3213,29 @@ function formatRestaurantDateTime(value) {
     }
 }
 
+function setPanelMessageTimer(message, temporary) {
+    const previous = panelMessageTimers.get(message);
+    if (previous !== undefined) window.clearTimeout(previous);
+    panelMessageTimers.delete(message);
+    if (!temporary) return;
+    const timer = window.setTimeout(() => {
+        if (panelMessageTimers.get(message) !== timer) return;
+        panelMessageTimers.delete(message);
+        message.textContent = "";
+        message.hidden = true;
+    }, 5000);
+    panelMessageTimers.set(message, timer);
+}
+
 function setShiftMessage(text, isError = false) {
     const message = document.getElementById("shift-message");
     if (!message) return;
+    setPanelMessageTimer(message, Boolean(text) && !isError);
     message.textContent = text;
     message.classList.toggle("message-error", isError);
     message.hidden = !text;
     shiftMessageIsError = Boolean(text) && isError;
+    shiftStatusError = false;
 }
 
 function renderShift(data) {
@@ -3155,6 +3245,15 @@ function renderShift(data) {
     status.classList.toggle("shift-badge-open", Boolean(turno));
     document.getElementById("shift-open-form").hidden = Boolean(turno);
     document.getElementById("shift-current").hidden = !turno;
+    document.getElementById("shift-close").hidden = !turno;
+    const newId = turno ? turno.id : null;
+    if (newId !== shiftCloseTurnId) {
+        shiftCloseTurnId = newId;
+        shiftCloseSummary = null;
+        shiftCloseError = false;
+        shiftCloseGeneration += 1;
+        if (newId) loadShiftClose();
+    }
     if (!turno) return;
     document.getElementById("shift-current-type").textContent =
         turno.tipo_turno_display
@@ -3169,12 +3268,165 @@ function renderShift(data) {
         formatMoney(turno.importe_inicial_caja);
 }
 
+function shiftTotalCents(value) {
+    const match = String(value).match(/^(0|[1-9]\d*)(?:\.(\d{1,2}))?$/);
+    if (!match) return null;
+    return BigInt(match[1]) * 100n + BigInt((match[2] || "").padEnd(2, "0"));
+}
+
+function updateShiftClosePreview() {
+    let valid = Boolean(shiftCloseSummary);
+    let total = 0n;
+    for (const medio of REVENUE_PAYMENT_METHODS) {
+        const amount = shiftCloseSummary
+            ? shiftTotalCents(shiftCloseSummary.declarados[medio]) : null;
+        document.getElementById(`shift-total-${medio}`).textContent =
+            amount === null ? "—" : formatRevenueCents(amount);
+        if (amount === null) valid = false;
+        else total += amount;
+    }
+    document.getElementById("shift-total-general").textContent =
+        valid ? formatRevenueCents(total) : "—";
+    document.getElementById("shift-close-submit").disabled =
+        !valid || shiftCloseError || shiftClosePending
+        || shiftCloseSummary.cuentas_pendientes.length > 0
+        || shiftCloseSummary.mozos_pendientes.length > 0;
+}
+
+async function loadShiftClose() {
+    const id = shiftCloseTurnId;
+    if (!id) return;
+    if (shiftCloseLoading) {
+        shiftCloseRefreshAgain = true;
+        return;
+    }
+    const generation = ++shiftCloseGeneration;
+    shiftCloseLoading = true;
+    const pending = document.getElementById("shift-close-pending");
+    if (!shiftCloseSummary) {
+        updateShiftClosePreview();
+        pending.hidden = false;
+        pending.textContent = "Consultando pendientes y recaudación…";
+    }
+    try {
+        const data = await fetchApi(API.cierreGeneral(id));
+        if (generation !== shiftCloseGeneration) return;
+        if (data.turno.estado !== "ABIERTO") {
+            await loadShiftStatus(true);
+            return;
+        }
+        const summary = data.resumen;
+        if (!summary || !Array.isArray(summary.cuentas_pendientes)
+            || !Array.isArray(summary.mozos_pendientes) || !summary.declarados
+            || typeof summary.revision !== "string"
+            || !/^[0-9a-f]{64}$/.test(summary.revision)
+            || REVENUE_PAYMENT_METHODS.some(
+                (medio) => shiftTotalCents(summary.declarados[medio]) === null,
+            )) {
+            throw new Error("El servidor devolvió un resumen incompleto.");
+        }
+        shiftCloseSummary = summary;
+        shiftCloseError = false;
+        const messages = [];
+        if (summary.mozos_pendientes.length) {
+            messages.push(`Mozos pendientes de cierre: ${summary.mozos_pendientes.map(
+                (mozo) => mozo.nombre,
+            ).join(", ")}.`);
+        }
+        if (summary.cuentas_pendientes.length) {
+            messages.push(`Cuentas sin cobrar o cerrar: ${summary.cuentas_pendientes.map(
+                (cuenta) => `#${cuenta.id} ${cuenta.mesa} (${cuenta.mozo || "sin mozo asignado"}, ${cuenta.estado})`,
+            ).join("; ")}.`);
+        }
+        pending.textContent = messages.length
+            ? `${messages.join(" ")} Resolvé estos pendientes antes de cerrar.`
+            : "";
+        pending.hidden = messages.length === 0;
+        pending.classList.toggle("message-error", messages.length > 0);
+    } catch (error) {
+        if (generation !== shiftCloseGeneration) return;
+        if (error instanceof StaleApiReadError) {
+            shiftCloseRefreshAgain = true;
+            return;
+        }
+        shiftCloseError = true;
+        pending.hidden = false;
+        pending.textContent = error.message || "No se pudo consultar el cierre general.";
+        pending.classList.add("message-error");
+    } finally {
+        shiftCloseLoading = false;
+        if (generation === shiftCloseGeneration) {
+            updateShiftClosePreview();
+        }
+        if (shiftCloseRefreshAgain) {
+            shiftCloseRefreshAgain = false;
+            if (shiftCloseTurnId) await loadShiftClose();
+        }
+    }
+}
+
+async function submitShiftClose() {
+    if (shiftClosePending || !shiftCloseSummary) return;
+    const id = shiftCloseTurnId;
+    const revision = shiftCloseSummary.revision;
+    if (!window.confirm("¿Confirmar definitivamente el cierre general del turno?")) return;
+    shiftClosePending = true;
+    updateShiftClosePreview();
+    try {
+        await fetchApi(API.cierreGeneral(id), {
+            method: "POST",
+            body: JSON.stringify({ revision }),
+        });
+        const updated = await loadShiftStatus(true);
+        setShiftMessage(
+            updated
+                ? "Cierre general confirmado. El estado del turno está actualizado."
+                : "Cierre general confirmado, pero no se pudo actualizar el estado. Actualizá la página.",
+            !updated,
+        );
+        await loadRevenueCloseRoster();
+    } catch (error) {
+        if (error.status === undefined) {
+            try {
+                const data = await fetchApi(API.cierreGeneral(id));
+                if (data.turno.estado === "CERRADO" && data.cierre) {
+                    const updated = await loadShiftStatus(true);
+                    setShiftMessage(
+                        updated
+                            ? "El turno está cerrado. El estado del turno está actualizado."
+                            : "El turno está cerrado, pero no se pudo actualizar el estado. Actualizá la página.",
+                        !updated,
+                    );
+                    await loadRevenueCloseRoster();
+                    return;
+                }
+            } catch (verificationError) {
+                setShiftMessage(
+                    "No se pudo verificar el cierre. Actualizá el estado antes de reintentar.",
+                    true,
+                );
+                return;
+            }
+        }
+        setShiftMessage(error.message || "No se pudo confirmar el cierre general.", true);
+        await loadShiftClose();
+    } finally {
+        shiftClosePending = false;
+        if (shiftCloseTurnId) updateShiftClosePreview();
+    }
+}
+
 async function loadShiftStatus(silent = false) {
     if (!document.getElementById("shift-panel")) return null;
     try {
         const data = await fetchApi(API.turnoActual);
+        const previousId = shiftCloseTurnId;
         renderShift(data);
-        if (shiftMessageIsError) setShiftMessage("");
+        if (data.abierto && previousId === shiftCloseTurnId
+            && !shiftClosePending && !shiftCloseLoading) {
+            await loadShiftClose();
+        }
+        if (shiftStatusError) setShiftMessage("");
         return true;
     } catch (error) {
         if (error instanceof StaleApiReadError) return false;
@@ -3187,6 +3439,7 @@ async function loadShiftStatus(silent = false) {
                 error.message || "No se pudo consultar el turno.",
                 true,
             );
+            shiftStatusError = true;
         }
         return false;
     }
@@ -3215,7 +3468,8 @@ async function submitShiftOpen(event) {
     const form = event.currentTarget;
     const button = document.getElementById("shift-open-button");
     const tipo = form.elements.tipo_turno.value;
-    const cents = moneyToCents(form.elements.importe_inicial_caja.value);
+    const rawAmount = form.elements.importe_inicial_caja.value.trim();
+    const cents = rawAmount === "" ? 0 : moneyToCents(rawAmount);
     if (!SHIFT_TYPE_LABELS[tipo]) {
         setShiftMessage("Elegí el tipo de turno.", true);
         form.elements.tipo_turno.focus();
@@ -3281,7 +3535,737 @@ function initializeShiftPanel() {
     const form = document.getElementById("shift-open-form");
     if (!form) return;
     form.addEventListener("submit", submitShiftOpen);
+    document.getElementById("shift-close-submit").addEventListener("click", submitShiftClose);
     loadShiftStatus();
+}
+
+function revenueCloseStorageKey(userId) {
+    return `restaurant:uncertain-revenue-close:${userId}`;
+}
+
+function setRevenueCloseMessage(text, kind = "info") {
+    const message = document.getElementById("bar-revenue-message");
+    setPanelMessageTimer(message, Boolean(text) && ["info", "success"].includes(kind));
+    message.textContent = text;
+    message.classList.toggle("message-error", kind === "error");
+    message.classList.toggle("message-success", kind === "success");
+    message.classList.toggle("message-warning", kind === "warning");
+    message.hidden = !text;
+    revenueCloseAmountError = false;
+}
+
+function restoreRevenueCloseOperation(userId) {
+    revenueCloseOperation = null;
+    try {
+        const saved = JSON.parse(
+            sessionStorage.getItem(revenueCloseStorageKey(userId)) || "null",
+        );
+        if (saved === null) return "";
+        if (
+            !saved
+            || !Number.isSafeInteger(saved.mozo_id)
+            || saved.mozo_id < 1
+            || !Number.isSafeInteger(saved.turno_id)
+            || saved.turno_id < 1
+            || typeof saved.clave_idempotencia !== "string"
+            || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+                .test(saved.clave_idempotencia)
+            || !saved.importes_declarados
+            || Object.keys(saved.importes_declarados).length
+                !== REVENUE_PAYMENT_METHODS.length
+            || REVENUE_PAYMENT_METHODS.some((medio) => (
+                typeof saved.importes_declarados[medio] !== "string"
+                || parseRevenueMoneyCents(saved.importes_declarados[medio]) === null
+            ))
+        ) {
+            throw new Error("La operación de cierre pendiente tiene datos inválidos.");
+        }
+        revenueCloseOperation = saved;
+        revenueCloseSelectedId = String(saved.mozo_id);
+        revenueCloseUncertain = true;
+        return "";
+    } catch (error) {
+        revenueCloseOperation = null;
+        try {
+            sessionStorage.removeItem(revenueCloseStorageKey(userId));
+        } catch {
+            // El error se informa y se evita enviar una solicitud con una clave desconocida.
+        }
+        return error.message || "No se pudo recuperar el cierre pendiente.";
+    }
+}
+
+function persistRevenueCloseOperation() {
+    try {
+        sessionStorage.setItem(
+            revenueCloseStorageKey(currentUser.id),
+            JSON.stringify(revenueCloseOperation),
+        );
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function clearRevenueCloseOperation() {
+    revenueCloseOperation = null;
+    revenueCloseUncertain = false;
+    try {
+        sessionStorage.removeItem(revenueCloseStorageKey(currentUser.id));
+    } catch {
+        // Si queda una copia anterior, al restaurarla se consultará el cierre definitivo.
+    }
+}
+
+function revenueCloseWaiterId(summary) {
+    return summary && summary.mozo ? String(summary.mozo.id) : "";
+}
+
+function revenueCloseDetailUrl(mozoId, turnoId) {
+    const query = new URLSearchParams({
+        mozo_id: String(mozoId),
+        turno_id: String(turnoId),
+    });
+    return `${API.cierreRecaudacionMozo}?${query.toString()}`;
+}
+
+function validateRevenueCloseResponse(data, expectedMozoId = null) {
+    const summary = data && data.mozo;
+    if (
+        !data
+        || !data.turno
+        || !Number.isSafeInteger(data.turno.id)
+        || !summary
+        || !summary.mozo
+        || !Number.isSafeInteger(summary.mozo.id)
+        || (expectedMozoId !== null && summary.mozo.id !== Number(expectedMozoId))
+        || !Array.isArray(summary.importes)
+        || summary.importes.length !== REVENUE_PAYMENT_METHODS.length
+        || typeof summary.estado_cierre !== "string"
+        || typeof summary.requiere_cierre !== "boolean"
+        || typeof summary.tiene_cuentas_pendientes !== "boolean"
+        || parseRevenueMoneyCents(summary.total_esperado) === null
+        || (
+            summary.estado_cierre === "CONFIRMADO"
+            && (
+                parseRevenueMoneyCents(summary.total_declarado) === null
+                || parseRevenueMoneyCents(
+                    summary.total_diferencia,
+                    true,
+                ) === null
+                || !summary.cierre_id
+            )
+        )
+    ) {
+        throw new Error("El servidor devolvió datos incompletos para el cierre.");
+    }
+    const rows = new Map();
+    for (const importe of summary.importes) {
+        if (
+            !importe
+            || !REVENUE_PAYMENT_METHODS.includes(importe.medio)
+            || rows.has(importe.medio)
+            || parseRevenueMoneyCents(importe.importe_esperado) === null
+            || (
+                summary.estado_cierre === "CONFIRMADO"
+                && (
+                    parseRevenueMoneyCents(importe.importe_declarado) === null
+                    || parseRevenueMoneyCents(importe.diferencia, true) === null
+                )
+            )
+        ) {
+            throw new Error("El servidor devolvió importes inválidos para el cierre.");
+        }
+        rows.set(importe.medio, importe);
+    }
+    if (REVENUE_PAYMENT_METHODS.some((medio) => !rows.has(medio))) {
+        throw new Error("El servidor no devolvió los tres medios de pago.");
+    }
+    return summary;
+}
+
+function renderRevenueCloseShift(turno) {
+    revenueCloseTurn = turno || null;
+    const status = document.getElementById("bar-revenue-shift-status");
+    const details = document.getElementById("bar-revenue-shift-details");
+    status.textContent = turno ? "Turno abierto" : "Sin turno abierto";
+    status.classList.toggle("shift-badge-open", Boolean(turno));
+    details.hidden = !turno;
+    if (!turno) return;
+    document.getElementById("bar-revenue-shift-type").textContent =
+        turno.tipo_turno_display
+        || SHIFT_TYPE_LABELS[turno.tipo_turno]
+        || turno.tipo_turno;
+    document.getElementById("bar-revenue-shift-state").textContent = turno.estado;
+    document.getElementById("bar-revenue-shift-opened-at").textContent =
+        formatRestaurantDateTime(turno.fecha_apertura);
+}
+
+function renderRevenueCloseWaiters(mozos) {
+    revenueCloseWaiters = mozos;
+    const select = document.getElementById("bar-revenue-waiter");
+    const previousId = revenueCloseSelectedId;
+    select.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = mozos.length ? "Elegí un mozo" : "No hay mozos relevantes";
+    select.append(placeholder);
+
+    for (const item of mozos) {
+        const option = document.createElement("option");
+        option.value = revenueCloseWaiterId(item);
+        const state = REVENUE_CLOSE_STATUS_LABELS[item.estado_cierre]
+            || item.estado_cierre;
+        const pending = item.cuentas_pendientes
+            ? ` · ${item.cuentas_pendientes} cuenta(s) pendiente(s)`
+            : "";
+        option.textContent =
+            `${item.mozo.nombre} — ${state} · ${item.cantidad_cobros} cobro(s)${pending}`;
+        select.append(option);
+    }
+
+    if (
+        revenueCloseOperation
+        && !mozos.some((item) => item.mozo.id === revenueCloseOperation.mozo_id)
+    ) {
+        const option = document.createElement("option");
+        option.value = String(revenueCloseOperation.mozo_id);
+        option.textContent = `Mozo #${revenueCloseOperation.mozo_id} — operación pendiente`;
+        select.append(option);
+    }
+    const selectedExists = [...select.options].some(
+        (option) => option.value === previousId,
+    );
+    select.value = selectedExists ? previousId : "";
+    if (!selectedExists && !revenueCloseOperation) revenueCloseSelectedId = "";
+    select.disabled = revenueClosePending || revenueCloseChecking
+        || Boolean(revenueCloseOperation)
+        || (!mozos.length && !revenueCloseOperation);
+    const empty = document.getElementById("bar-revenue-empty");
+    empty.hidden = Boolean(mozos.length || revenueCloseOperation);
+    empty.textContent = "No hay mozos con cobros o cuentas pendientes en este turno. "
+        + "No se requiere un cierre individual.";
+}
+
+function setRevenueDifference(element, cents) {
+    element.textContent = cents === null ? "—" : formatRevenueCents(cents);
+    element.classList.toggle(
+        "bar-revenue-difference-positive",
+        cents !== null && cents > 0n,
+    );
+    element.classList.toggle(
+        "bar-revenue-difference-negative",
+        cents !== null && cents < 0n,
+    );
+}
+
+function declaredRevenueCents(value) {
+    return String(value).trim() === "" ? 0n : parseRevenueMoneyCents(value);
+}
+
+function updateRevenueClosePreview() {
+    if (!revenueCloseSummary) return;
+    let totalDeclared = 0n;
+    let valid = true;
+    const expectedByMethod = new Map(
+        revenueCloseSummary.importes.map((item) => [item.medio, item]),
+    );
+
+    for (const medio of REVENUE_PAYMENT_METHODS) {
+        const input = document.getElementById(`bar-revenue-declared-${medio}`);
+        const expected = parseRevenueMoneyCents(
+            expectedByMethod.get(medio).importe_esperado,
+        );
+        const confirmed = revenueCloseSummary.estado_cierre === "CONFIRMADO";
+        input.disabled = confirmed
+            || !revenueCloseSummary.requiere_cierre
+            || revenueCloseSummary.tiene_cuentas_pendientes
+            || revenueClosePending
+            || revenueCloseChecking
+            || Boolean(revenueCloseOperation);
+        const expectedNode = document.getElementById(`bar-revenue-expected-${medio}`);
+        expectedNode.textContent = formatRevenueCents(expected);
+        const declared = confirmed
+            ? parseRevenueMoneyCents(
+                expectedByMethod.get(medio).importe_declarado,
+            )
+            : declaredRevenueCents(input.value);
+        if (confirmed) {
+            input.value = centsToRevenueMoney(declared);
+        }
+        if (declared === null) {
+            valid = false;
+            setRevenueDifference(
+                document.getElementById(`bar-revenue-difference-${medio}`),
+                null,
+            );
+        } else {
+            totalDeclared += declared;
+            setRevenueDifference(
+                document.getElementById(`bar-revenue-difference-${medio}`),
+                declared - expected,
+            );
+        }
+    }
+
+    const expectedTotal = parseRevenueMoneyCents(revenueCloseSummary.total_esperado);
+    document.getElementById("bar-revenue-total-expected").textContent =
+        formatRevenueCents(expectedTotal);
+    document.getElementById("bar-revenue-total-declared").textContent =
+        valid ? formatRevenueCents(totalDeclared) : "—";
+    const totalDifference = valid ? totalDeclared - expectedTotal : null;
+    setRevenueDifference(
+        document.getElementById("bar-revenue-total-difference"),
+        totalDifference,
+    );
+
+    const confirmed = revenueCloseSummary.estado_cierre === "CONFIRMADO";
+    const blocked = revenueCloseSummary.tiene_cuentas_pendientes;
+    const canSubmit = revenueCloseSummary.requiere_cierre
+        && !confirmed
+        && !blocked
+        && Boolean(revenueCloseTurn)
+        && revenueCloseTurn.estado === "ABIERTO"
+        && (!revenueCloseOperation
+            || revenueCloseOperation.turno_id === revenueCloseTurn.id)
+        && valid
+        && !revenueClosePending
+        && !revenueCloseChecking
+        && !revenueCloseUncertain;
+    const submit = document.getElementById("bar-revenue-submit");
+    submit.hidden = confirmed || !revenueCloseSummary.requiere_cierre;
+    submit.disabled = !canSubmit;
+    submit.textContent = revenueClosePending
+        ? "Confirmando…"
+        : revenueCloseOperation
+            ? "Reintentar con la misma clave"
+            : "Confirmar cierre individual";
+    document.getElementById("bar-revenue-check-status").hidden =
+        !revenueCloseOperation || !revenueCloseUncertain || revenueClosePending;
+    if (
+        revenueCloseInputsTouched
+        && !confirmed
+        && !revenueCloseOperation
+        && !valid
+        && (revenueCloseAmountError
+            || !document.getElementById("bar-revenue-message").classList
+                .contains("message-error"))
+    ) {
+        setRevenueCloseMessage(
+            "Ingresá los tres importes con hasta dos decimales. Podés declarar $0.",
+            "error",
+        );
+        revenueCloseAmountError = true;
+    } else if (
+        revenueCloseInputsTouched
+        && valid
+        && !revenueCloseOperation
+        && revenueCloseAmountError
+    ) {
+        setRevenueCloseMessage(
+            "Importes válidos. Revisá las diferencias antes de confirmar.",
+        );
+    }
+}
+
+function renderRevenueCloseSummary(data, preserveValues = true) {
+    const summary = validateRevenueCloseResponse(
+        data,
+        revenueCloseSelectedId || null,
+    );
+    revenueCloseWaiters = revenueCloseWaiters.map((item) => (
+        item.mozo.id === summary.mozo.id ? summary : item
+    ));
+    const sameMozo = revenueCloseSummary
+        && revenueCloseSummary.mozo.id === summary.mozo.id;
+    revenueCloseSummary = summary;
+    revenueCloseTurn = data.turno;
+    document.getElementById("bar-revenue-detail").hidden = false;
+    document.getElementById("bar-revenue-waiter-name").textContent =
+        summary.mozo.nombre;
+    document.getElementById("bar-revenue-waiter-context").textContent =
+        `${summary.cantidad_cobros} cobro(s) en este turno`;
+    const status = document.getElementById("bar-revenue-close-status");
+    status.textContent = REVENUE_CLOSE_STATUS_LABELS[summary.estado_cierre]
+        || summary.estado_cierre;
+    status.classList.toggle(
+        "shift-badge-open",
+        summary.estado_cierre === "CONFIRMADO",
+    );
+
+    const operationMatches = revenueCloseOperation
+        && revenueCloseOperation.mozo_id === summary.mozo.id
+        && revenueCloseOperation.turno_id === data.turno.id;
+    for (const medio of REVENUE_PAYMENT_METHODS) {
+        const input = document.getElementById(`bar-revenue-declared-${medio}`);
+        const payment = summary.importes.find((item) => item.medio === medio);
+        if (summary.estado_cierre === "CONFIRMADO") {
+            input.value = payment.importe_declarado;
+        } else if (operationMatches) {
+            input.value = revenueCloseOperation.importes_declarados[medio];
+        } else if (!preserveValues || !sameMozo) {
+            input.value = "";
+        }
+        input.disabled = summary.estado_cierre === "CONFIRMADO"
+            || !summary.requiere_cierre
+            || summary.tiene_cuentas_pendientes
+            || revenueClosePending
+            || Boolean(revenueCloseOperation);
+    }
+
+    const pendingWarning = document.getElementById("bar-revenue-pending-warning");
+    pendingWarning.hidden = !summary.tiene_cuentas_pendientes;
+    pendingWarning.textContent = summary.tiene_cuentas_pendientes
+        ? `Hay ${summary.cuentas_pendientes} cuenta(s) pendiente(s). Resolvelas antes de confirmar el cierre.`
+        : "";
+    const confirmationDetails = document.getElementById(
+        "bar-revenue-confirmation-details",
+    );
+    confirmationDetails.hidden = summary.estado_cierre !== "CONFIRMADO"
+        || !summary.fecha_confirmacion;
+    document.getElementById("bar-revenue-confirmed-at").textContent =
+        summary.fecha_confirmacion
+            ? formatRestaurantDateTime(summary.fecha_confirmacion)
+            : "Fecha no disponible";
+
+    if (summary.estado_cierre === "CONFIRMADO") clearRevenueCloseOperation();
+    const state = document.getElementById("bar-revenue-state");
+    state.textContent = summary.estado_cierre === "CONFIRMADO" ? ""
+        : !summary.requiere_cierre && !summary.tiene_cuentas_pendientes
+            ? "Este mozo no tiene cobros en el turno y no requiere cierre individual."
+            : operationMatches
+                ? "La operación conserva sus importes y clave de idempotencia. "
+                    + "Podés reintentar o verificar su estado."
+                : "";
+    state.hidden = !state.textContent;
+    updateRevenueClosePreview();
+    renderRevenueCloseWaiters(revenueCloseWaiters);
+}
+
+function renderRevenueCloseResponseMessage(error) {
+    if (error.status === 400) {
+        return `Datos inválidos. Revisá los importes declarados. ${error.message}`;
+    }
+    if (error.status === 409) {
+        return error.message || "El cierre no se puede confirmar con el estado actual.";
+    }
+    if (error.status === 401 || error.status === 403) {
+        return "Tu sesión venció o no tenés permiso para confirmar cierres de recaudación.";
+    }
+    if (error.status === undefined) {
+        return "No se recibió respuesta del servidor. Se verificará el estado del cierre.";
+    }
+    return `No se pudo confirmar el cierre (HTTP ${error.status}). Se verificará su estado.`;
+}
+
+async function loadRevenueCloseDetail(mozoId, turnoId = null) {
+    const generation = ++revenueCloseDetailGeneration;
+    const turnoIdToUse = turnoId || (revenueCloseTurn && revenueCloseTurn.id);
+    if (!turnoIdToUse) return false;
+    try {
+        const data = await fetchApi(
+            revenueCloseDetailUrl(mozoId, turnoIdToUse),
+        );
+        if (generation !== revenueCloseDetailGeneration) return false;
+        renderRevenueCloseSummary(data);
+        return true;
+    } catch (error) {
+        if (generation !== revenueCloseDetailGeneration) return false;
+        if (error instanceof StaleApiReadError) return false;
+        document.getElementById("bar-revenue-detail").hidden = true;
+        setRevenueCloseMessage(
+            error.status === 404
+                ? "No hay un cierre confirmado para ese mozo y turno."
+                : error.message || "No se pudo consultar la recaudación del mozo.",
+            "error",
+        );
+        return false;
+    }
+}
+
+async function verifyRevenueCloseOperation() {
+    if (!revenueCloseOperation || revenueClosePending || revenueCloseChecking) return;
+    revenueCloseChecking = true;
+    renderRevenueCloseWaiters(revenueCloseWaiters);
+    updateRevenueClosePreview();
+    setRevenueCloseMessage("Verificando si el cierre quedó confirmado…", "status");
+    try {
+        const data = await fetchApi(
+            revenueCloseDetailUrl(
+                revenueCloseOperation.mozo_id,
+                revenueCloseOperation.turno_id,
+            ),
+        );
+        renderRevenueCloseSummary(data);
+        if (data.mozo.estado_cierre === "CONFIRMADO") {
+            setRevenueCloseMessage(
+                "El cierre ya estaba confirmado. Se muestran sus importes definitivos.",
+                "success",
+            );
+        } else {
+            revenueCloseUncertain = false;
+            setRevenueCloseMessage(
+                "El servidor informa que todavía no hay un cierre confirmado. "
+                    + "Podés reintentar usando la misma clave.",
+                "warning",
+            );
+        }
+    } catch (error) {
+        if (error.status === 404) {
+            revenueCloseUncertain = false;
+            setRevenueCloseMessage(
+                "No existe un cierre confirmado para esta operación. "
+                    + "Si el turno sigue abierto, el reintento conservará la misma clave.",
+                "warning",
+            );
+        } else {
+            revenueCloseUncertain = true;
+            setRevenueCloseMessage(
+                "No se pudo verificar el estado. No envíes otra operación; "
+                    + "volvé a verificar cuando se restablezca la conexión.",
+                "error",
+            );
+        }
+    } finally {
+        revenueCloseChecking = false;
+        renderRevenueCloseWaiters(revenueCloseWaiters);
+        if (revenueCloseSummary) updateRevenueClosePreview();
+    }
+}
+
+async function loadRevenueCloseRoster() {
+    if (revenueClosePending || revenueCloseChecking) return false;
+    const refresh = document.getElementById("bar-revenue-refresh");
+    refresh.disabled = true;
+    setRevenueCloseMessage("Consultando el turno y los mozos…", "status");
+    try {
+        const data = await fetchApi(API.cierreRecaudacionMozo);
+        if (!data || !data.turno || !Array.isArray(data.mozos)) {
+            throw new Error("El servidor devolvió un listado de recaudación incompleto.");
+        }
+        renderRevenueCloseShift(data.turno);
+        renderRevenueCloseWaiters(data.mozos);
+        if (revenueCloseOperation) {
+            revenueCloseSelectedId = String(revenueCloseOperation.mozo_id);
+            document.getElementById("bar-revenue-waiter").value =
+                revenueCloseSelectedId;
+            await verifyRevenueCloseOperation();
+        } else {
+            setRevenueCloseMessage("");
+            const selectedId = document.getElementById("bar-revenue-waiter").value;
+            if (selectedId) await loadRevenueCloseDetail(selectedId, data.turno.id);
+        }
+        return true;
+    } catch (error) {
+        if (error instanceof StaleApiReadError) return false;
+        renderRevenueCloseShift(null);
+        renderRevenueCloseWaiters([]);
+        document.getElementById("bar-revenue-detail").hidden = true;
+        setRevenueCloseMessage(
+            error.status === 409
+                ? "No hay un turno abierto. Abrí el turno general para consultar cierres."
+                : error.message || "No se pudo consultar la recaudación del turno.",
+            error.status === 409 ? "warning" : "error",
+        );
+        if (revenueCloseOperation) {
+            await verifyRevenueCloseOperation();
+        }
+        return false;
+    } finally {
+        refresh.disabled = false;
+    }
+}
+
+async function submitRevenueClose() {
+    if (
+        revenueClosePending
+        || revenueCloseChecking
+        || revenueCloseUncertain
+        || !revenueCloseSummary
+        || !revenueCloseSummary.requiere_cierre
+        || revenueCloseSummary.tiene_cuentas_pendientes
+        || !revenueCloseTurn
+        || revenueCloseTurn.estado !== "ABIERTO"
+    ) return;
+
+    const importes = {};
+    for (const medio of REVENUE_PAYMENT_METHODS) {
+        const input = document.getElementById(`bar-revenue-declared-${medio}`);
+        const cents = declaredRevenueCents(input.value);
+        if (cents === null) {
+            setRevenueCloseMessage(
+                "Ingresá un importe válido entre 0 y 9.999.999.999,99, con hasta dos decimales.",
+                "error",
+            );
+            input.focus();
+            return;
+        }
+        importes[medio] = centsToRevenueMoney(cents);
+    }
+
+    const signature = JSON.stringify({
+        turno_id: revenueCloseTurn.id,
+        mozo_id: revenueCloseSummary.mozo.id,
+        importes_declarados: importes,
+    });
+    if (revenueCloseOperation) {
+        const existingSignature = JSON.stringify({
+            turno_id: revenueCloseOperation.turno_id,
+            mozo_id: revenueCloseOperation.mozo_id,
+            importes_declarados: revenueCloseOperation.importes_declarados,
+        });
+        if (signature !== existingSignature) {
+            setRevenueCloseMessage(
+                "La operación pendiente no puede cambiar sus importes. Verificá su estado antes de continuar.",
+                "error",
+            );
+            return;
+        }
+    }
+
+    const totalEsperado = parseRevenueMoneyCents(
+        revenueCloseSummary.total_esperado,
+    );
+    const totalDeclarado = REVENUE_PAYMENT_METHODS.reduce(
+        (total, medio) => total + parseRevenueMoneyCents(importes[medio]),
+        0n,
+    );
+    if (totalDeclarado > 999999999999n) {
+        setRevenueCloseMessage(
+            "La suma declarada excede el máximo admitido. Revisá los importes.",
+            "error",
+        );
+        return;
+    }
+    const diferencia = totalDeclarado - totalEsperado;
+    const confirmation = window.confirm(
+        `Confirmar el cierre definitivo de ${revenueCloseSummary.mozo.nombre}?\n\n`
+            + `Esperado: ${formatRevenueCents(totalEsperado)}\n`
+            + `Declarado: ${formatRevenueCents(totalDeclarado)}\n`
+            + `Diferencia (declarado - esperado): ${formatRevenueCents(diferencia)}\n\n`
+            + "El cierre confirmado no se puede modificar ni eliminar.",
+    );
+    if (!confirmation) return;
+
+    if (!revenueCloseOperation) {
+        try {
+            revenueCloseOperation = {
+                mozo_id: revenueCloseSummary.mozo.id,
+                turno_id: revenueCloseTurn.id,
+                clave_idempotencia: generateIdempotencyKey(),
+                importes_declarados: importes,
+            };
+        } catch (error) {
+            setRevenueCloseMessage(error.message, "error");
+            return;
+        }
+        if (!persistRevenueCloseOperation()) {
+            revenueCloseOperation = null;
+            setRevenueCloseMessage(
+                "El navegador no pudo guardar la clave de la operación. "
+                    + "No se envió el cierre; revisá el almacenamiento y reintentá.",
+                "error",
+            );
+            return;
+        }
+    }
+
+    revenueClosePending = true;
+    renderRevenueCloseWaiters(revenueCloseWaiters);
+    updateRevenueClosePreview();
+    try {
+        const data = await fetchApi(API.cierreRecaudacionMozo, {
+            method: "POST",
+            body: JSON.stringify({
+                mozo_id: revenueCloseOperation.mozo_id,
+                clave_idempotencia: revenueCloseOperation.clave_idempotencia,
+                importes_declarados: revenueCloseOperation.importes_declarados,
+            }),
+        });
+        validateRevenueCloseResponse(data, revenueCloseOperation.mozo_id);
+        clearRevenueCloseOperation();
+        renderRevenueCloseSummary(data, false);
+        setRevenueCloseMessage(
+            "Cierre confirmado correctamente. Los importes definitivos son de solo lectura.",
+            "success",
+        );
+        if (shiftCloseTurnId) await loadShiftClose();
+    } catch (error) {
+        if (error.status === 400 || error.status === 409) {
+            clearRevenueCloseOperation();
+            await loadRevenueCloseDetail(
+                revenueCloseSelectedId,
+                revenueCloseTurn.id,
+            );
+            setRevenueCloseMessage(
+                renderRevenueCloseResponseMessage(error),
+                "error",
+            );
+        } else {
+            revenueCloseUncertain = true;
+            setRevenueCloseMessage(renderRevenueCloseResponseMessage(error), "warning");
+        }
+    } finally {
+        revenueClosePending = false;
+        renderRevenueCloseWaiters(revenueCloseWaiters);
+        if (revenueCloseSummary) updateRevenueClosePreview();
+        if (revenueCloseUncertain && revenueCloseOperation) {
+            await verifyRevenueCloseOperation();
+        }
+    }
+}
+
+function initializeRevenueClosePanel() {
+    const section = document.getElementById("bar-revenue-close");
+    if (!section) return;
+    section.hidden = currentUser.rol !== "BARRA";
+    if (currentUser.rol !== "BARRA") return;
+
+    document.getElementById("bar-revenue-refresh").addEventListener(
+        "click",
+        loadRevenueCloseRoster,
+    );
+    document.getElementById("bar-revenue-waiter").addEventListener(
+        "change",
+        async (event) => {
+            if (revenueCloseOperation) return;
+            revenueCloseSelectedId = event.currentTarget.value;
+            revenueCloseInputsTouched = false;
+            revenueCloseSummary = null;
+            setRevenueCloseMessage("");
+            document.getElementById("bar-revenue-detail").hidden = true;
+            if (revenueCloseSelectedId) {
+                await loadRevenueCloseDetail(revenueCloseSelectedId);
+            } else {
+                setRevenueCloseMessage("");
+            }
+        },
+    );
+    for (const medio of REVENUE_PAYMENT_METHODS) {
+        document.getElementById(`bar-revenue-declared-${medio}`).addEventListener(
+            "input",
+            () => {
+                if (!revenueCloseOperation) {
+                    revenueCloseInputsTouched = true;
+                    updateRevenueClosePreview();
+                }
+            },
+        );
+    }
+    document.getElementById("bar-revenue-submit").addEventListener(
+        "click",
+        submitRevenueClose,
+    );
+    document.getElementById("bar-revenue-check-status").addEventListener(
+        "click",
+        verifyRevenueCloseOperation,
+    );
+
+    const restoreError = restoreRevenueCloseOperation(currentUser.id);
+    if (restoreError) {
+        setRevenueCloseMessage(restoreError, "error");
+    }
+    loadRevenueCloseRoster();
 }
 
 function initializeLogin() {
@@ -3293,6 +4277,9 @@ async function initializeOperationalPage() {
     document.getElementById("logout-button").addEventListener("click", logout);
     const user = await loadCurrentUser();
     if (!user) return;
+    if (document.body.dataset.page === "admin" && user.rol === "ADMINISTRADOR") {
+        initializeHistorial();
+    }
     const uncertainRestoreError = restoreUncertainOrderMesas(user.id);
     const cancellationRestoreError =
         restoreUncertainCancellationRequests(user.id);
@@ -3304,6 +4291,8 @@ async function initializeOperationalPage() {
         barRetirements.hidden = user.rol !== "BARRA";
         const barPreparations = document.getElementById("bar-preparations");
         barPreparations.hidden = user.rol !== "BARRA";
+        const barRevenueClose = document.getElementById("bar-revenue-close");
+        if (barRevenueClose) barRevenueClose.hidden = user.rol !== "BARRA";
         if (user.rol === "BARRA") {
             document.getElementById("bar-preparations-list").addEventListener(
                 "click",
@@ -3321,6 +4310,7 @@ async function initializeOperationalPage() {
                     if (button) confirmBarRetirement(button);
                 },
             );
+            initializeRevenueClosePanel();
         }
         initializeOrderForm();
         initializeShiftPanel();

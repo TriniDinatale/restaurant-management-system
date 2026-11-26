@@ -1,15 +1,16 @@
 
 from decimal import Decimal
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as datetime_timezone
 from types import SimpleNamespace
-from threading import Barrier, Event, Thread
+from threading import Barrier, Event, Thread, current_thread
 import time
 
 from django.core.exceptions import ValidationError
 from django.db import close_old_connections, connection, transaction
 from django.db.models import ProtectedError
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.test import TestCase, skipUnlessDBFeature
+from django.test import TransactionTestCase as DjangoTransactionTestCase
 from django.utils import timezone
 
 from productos.models import Categoria, Producto
@@ -18,9 +19,11 @@ from usuarios.models import Sector, User
 from .models import (
     AvisoRetiro,
     AvisoCargaBarra,
+    CierreRecaudacionMozo,
     CobroCuenta,
     Cuenta,
     DetallePedido,
+    ImporteCierreRecaudacionMozo,
     ImportePagoCuenta,
     LecturaNotificacionCancelacion,
     Mesa,
@@ -29,14 +32,50 @@ from .models import (
     SolicitudCancelacionDetalle,
     Turno,
 )
+from .services import (
+    CierreRecaudacionConflict,
+    confirmar_cierre_general,
+    confirmar_cierre_recaudacion_mozo,
+    resumen_cierre_general,
+)
 
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
 from unittest.mock import PropertyMock, patch
-from django.db import IntegrityError
+from django.db import DatabaseError, IntegrityError
 from uuid import uuid4
+
+TRIGGERS_SIN_TRUNCATE = (
+    (
+        "pedidos_cierrerecaudacionmozo",
+        "pedidos_cierre_recaudacion_mozo_sin_truncate",
+    ),
+    (
+        "pedidos_importecierrerecaudacionmozo",
+        "pedidos_importe_cierre_recaudacion_mozo_sin_truncate",
+    ),
+)
+
+
+class TransactionTestCase(DjangoTransactionTestCase):
+    """El flush de Django usa TRUNCATE, que los triggers de cierres rechazan."""
+
+    def _fixture_teardown(self):
+        tablas = set(connection.introspection.table_names())
+        activos = [(t, g) for t, g in TRIGGERS_SIN_TRUNCATE if t in tablas]
+        with connection.cursor() as cursor:
+            for tabla, trigger in activos:
+                cursor.execute(f"ALTER TABLE {tabla} DISABLE TRIGGER {trigger}")
+        try:
+            super()._fixture_teardown()
+        finally:
+            with connection.cursor() as cursor:
+                for tabla, trigger in activos:
+                    cursor.execute(
+                        f"ALTER TABLE {tabla} ENABLE TRIGGER {trigger}"
+                    )
 
 
 def preparar_pedido_para_cierre(pedido, estado=PreparacionPedidoSector.Estado.LISTO,
@@ -6208,6 +6247,22 @@ class AbrirTurnoAPITests(TurnoEndpointsMixin, APITestCase):
             Decimal("0.00"),
         )
 
+    def test_importe_omitido_o_vacio_equivale_a_cero_en_reintento(self):
+        self.client.force_authenticate(user=self.barra)
+        datos = self.payload()
+        datos.pop("importe_inicial_caja")
+        respuesta = self.client.post(self.url, datos, format="json")
+        self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(respuesta.data["importe_inicial_caja"], "0.00")
+        for importe in ["", "  ", "0", "0.00"]:
+            with self.subTest(importe=importe):
+                repetida = self.client.post(
+                    self.url, {**datos, "importe_inicial_caja": importe}, format="json",
+                )
+                self.assertEqual(repetida.status_code, status.HTTP_200_OK)
+                self.assertEqual(repetida.data["id"], respuesta.data["id"])
+        self.assertEqual(Turno.objects.get().importe_inicial_caja, Decimal("0.00"))
+
     def test_fecha_apertura_la_define_el_servidor(self):
         antes = timezone.now()
         self.abrir()
@@ -6229,7 +6284,7 @@ class AbrirTurnoAPITests(TurnoEndpointsMixin, APITestCase):
             with self.subTest(cambios=cambios):
                 response = self.abrir(**cambios)
                 self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        for campo in ["tipo_turno", "importe_inicial_caja", "clave_idempotencia"]:
+        for campo in ["tipo_turno", "clave_idempotencia"]:
             with self.subTest(faltante=campo):
                 datos = self.payload()
                 datos.pop(campo)
@@ -6537,3 +6592,2037 @@ class AbrirTurnoConcurrenteTests(TurnoEndpointsMixin, TransactionTestCase):
         self.assertEqual(Turno.objects.count(), 1)
         ids = {r.data["id"] for r in resultados.values()}
         self.assertEqual(len(ids), 1)
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_reintento_concurrente_reconsulta_clave_si_otro_ya_abrio(self):
+        from .views import AbrirTurnoView
+
+        self.crear_usuarios()
+        datos = self.payload()
+        consultado = Event()
+        continuar = Event()
+        resultados = []
+        errores = []
+        original = AbrirTurnoView.respuesta_existente
+
+        def esperar_despues_de_consulta(vista, payload):
+            respuesta = original(vista, payload)
+            if current_thread() is hilo and not consultado.is_set():
+                consultado.set()
+                if not continuar.wait(timeout=10):
+                    raise TimeoutError("No se liberó el reintento.")
+            return respuesta
+
+        def reintentar():
+            close_old_connections()
+            try:
+                cliente = APIClient()
+                cliente.force_authenticate(user=User.objects.get(pk=self.barra.pk))
+                resultados.append(cliente.post(reverse("turno-abrir"), datos, format="json"))
+            except Exception as exc:
+                errores.append(exc)
+            finally:
+                close_old_connections()
+
+        hilo = Thread(target=reintentar)
+        with patch.object(AbrirTurnoView, "respuesta_existente", esperar_despues_de_consulta):
+            hilo.start()
+            try:
+                self.assertTrue(consultado.wait(timeout=5))
+                cliente = APIClient()
+                cliente.force_authenticate(user=self.barra)
+                creado = cliente.post(reverse("turno-abrir"), datos, format="json")
+            finally:
+                continuar.set()
+                hilo.join(timeout=15)
+        self.assertFalse(hilo.is_alive())
+        self.assertEqual(errores, [])
+        self.assertEqual(creado.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resultados[0].status_code, status.HTTP_200_OK)
+        self.assertEqual(resultados[0].data["id"], creado.data["id"])
+        self.assertEqual(Turno.objects.count(), 1)
+
+
+class CierreRecaudacionMozoFixtures:
+    def setUp(self):
+        salon = Sector.objects.create(nombre=Sector.Nombre.SALON)
+        barra = Sector.objects.create(nombre=Sector.Nombre.BARRA)
+        self.mozo = User.objects.create_user(
+            username="cierre_mozo",
+            password="clave-de-prueba",
+            rol=User.Rol.MOZO,
+            sector=salon,
+        )
+        self.otro_mozo = User.objects.create_user(
+            username="cierre_otro_mozo",
+            password="clave-de-prueba",
+            rol=User.Rol.MOZO,
+            sector=salon,
+        )
+        self.barra_user = User.objects.create_user(
+            username="cierre_barra",
+            password="clave-de-prueba",
+            rol=User.Rol.BARRA,
+            sector=barra,
+        )
+        self.turno = self.crear_turno(Turno.Tipo.TURNO_1, cerrado=True)
+
+    def crear_turno(self, tipo, cerrado=False):
+        datos = {}
+        if cerrado:
+            datos = {
+                "estado": Turno.Estado.CERRADO,
+                "fecha_cierre": timezone.now() + timedelta(hours=1),
+                "cerrado_por": self.barra_user,
+            }
+        return Turno.objects.create(
+            tipo_turno=tipo,
+            abierto_por=self.barra_user,
+            importe_inicial_caja=Decimal("0.00"),
+            clave_idempotencia=uuid4(),
+            **datos,
+        )
+
+    def crear_cierre(self, con_importes=True, **overrides):
+        """Crea la cabecera y, por defecto, tres importes coherentes.
+
+        La base exige los tres importes al COMMIT; con_importes=False deja
+        al llamador la obligación de completarlos.
+        """
+        datos = {
+            "turno": self.turno,
+            "mozo": self.mozo,
+            "confirmado_por": self.barra_user,
+            "clave_idempotencia": uuid4(),
+            "cantidad_cobros": 2,
+            "total_esperado": Decimal("1000.00"),
+            "total_declarado": Decimal("1000.00"),
+            "total_diferencia": Decimal("0.00"),
+        }
+        datos.update(overrides)
+        cierre = CierreRecaudacionMozo.objects.create(**datos)
+        if con_importes:
+            self.completar_importes(cierre)
+        return cierre
+
+    def completar_importes(self, cierre):
+        """Efectivo recibe los totales de la cabecera; los otros medios, cero."""
+        for medio in CobroCuenta.Medio.values:
+            efectivo = medio == CobroCuenta.Medio.EFECTIVO
+            esperado = cierre.total_esperado if efectivo else Decimal("0.00")
+            declarado = cierre.total_declarado if efectivo else Decimal("0.00")
+            self.crear_importe(
+                cierre,
+                medio=medio,
+                importe_esperado=esperado,
+                importe_declarado=declarado,
+                diferencia=declarado - esperado,
+            )
+
+    def crear_importe(self, cierre, **overrides):
+        datos = {
+            "cierre": cierre,
+            "medio": CobroCuenta.Medio.EFECTIVO,
+            "importe_esperado": Decimal("100.00"),
+            "importe_declarado": Decimal("100.00"),
+            "diferencia": Decimal("0.00"),
+        }
+        datos.update(overrides)
+        return ImporteCierreRecaudacionMozo.objects.create(**datos)
+
+    def assertRechazado(self, funcion, **kwargs):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                funcion(**kwargs)
+
+
+class CierreRecaudacionMozoModelTests(CierreRecaudacionMozoFixtures, TestCase):
+    # Cabecera
+
+    def test_creacion_valida(self):
+        cierre = self.crear_cierre(observaciones="Todo en orden")
+
+        cierre.refresh_from_db()
+        self.assertEqual(cierre.turno, self.turno)
+        self.assertEqual(cierre.mozo, self.mozo)
+        self.assertEqual(cierre.confirmado_por, self.barra_user)
+        self.assertIsNotNone(cierre.fecha_confirmacion)
+        self.assertEqual(cierre.observaciones, "Todo en orden")
+        self.assertEqual(cierre.total_diferencia, Decimal("0.00"))
+
+    def test_observaciones_son_opcionales(self):
+        cierre = self.crear_cierre()
+
+        self.assertEqual(cierre.observaciones, "")
+        cierre.full_clean()
+
+    def test_rechaza_dos_cierres_del_mismo_mozo_en_el_mismo_turno(self):
+        self.crear_cierre()
+
+        self.assertRechazado(self.crear_cierre)
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 1)
+
+    def test_permite_cierres_del_mismo_mozo_en_turnos_distintos(self):
+        otro_turno = self.crear_turno(Turno.Tipo.TURNO_2)
+        self.crear_cierre()
+        self.crear_cierre(turno=otro_turno)
+
+        self.assertEqual(
+            CierreRecaudacionMozo.objects.filter(mozo=self.mozo).count(),
+            2,
+        )
+
+    def test_permite_cierres_de_distintos_mozos_en_el_mismo_turno(self):
+        self.crear_cierre()
+        self.crear_cierre(mozo=self.otro_mozo)
+
+        self.assertEqual(self.turno.cierres_recaudacion.count(), 2)
+
+    def test_rechaza_clave_de_idempotencia_duplicada(self):
+        clave = uuid4()
+        self.crear_cierre(clave_idempotencia=clave)
+
+        self.assertRechazado(
+            self.crear_cierre,
+            mozo=self.otro_mozo,
+            clave_idempotencia=clave,
+        )
+
+    def test_rechaza_cantidad_de_cobros_negativa(self):
+        self.assertRechazado(self.crear_cierre, cantidad_cobros=-1)
+
+    def test_rechaza_total_esperado_negativo(self):
+        self.assertRechazado(
+            self.crear_cierre,
+            total_esperado=Decimal("-1.00"),
+            total_declarado=Decimal("0.00"),
+            total_diferencia=Decimal("1.00"),
+        )
+
+    def test_rechaza_total_declarado_negativo(self):
+        self.assertRechazado(
+            self.crear_cierre,
+            total_esperado=Decimal("0.00"),
+            total_declarado=Decimal("-1.00"),
+            total_diferencia=Decimal("-1.00"),
+        )
+
+    def test_admite_diferencia_positiva_negativa_y_cero(self):
+        faltante = self.crear_cierre(
+            total_declarado=Decimal("900.00"),
+            total_diferencia=Decimal("-100.00"),
+        )
+        sobrante = self.crear_cierre(
+            mozo=self.otro_mozo,
+            total_declarado=Decimal("1250.50"),
+            total_diferencia=Decimal("250.50"),
+        )
+        exacto = self.crear_cierre(
+            mozo=self.barra_user,
+            total_diferencia=Decimal("0.00"),
+        )
+
+        faltante.refresh_from_db()
+        sobrante.refresh_from_db()
+        exacto.refresh_from_db()
+        self.assertEqual(faltante.total_diferencia, Decimal("-100.00"))
+        self.assertEqual(sobrante.total_diferencia, Decimal("250.50"))
+        self.assertEqual(exacto.total_diferencia, Decimal("0.00"))
+
+    def test_rechaza_total_diferencia_incoherente(self):
+        self.assertRechazado(
+            self.crear_cierre,
+            total_declarado=Decimal("900.00"),
+            total_diferencia=Decimal("0.00"),
+        )
+        self.assertRechazado(
+            self.crear_cierre,
+            total_declarado=Decimal("900.00"),
+            total_diferencia=Decimal("100.00"),
+        )
+
+    # Importes por medio
+
+    def test_importes_por_medio_con_diferencias_coherentes(self):
+        cierre = self.crear_cierre(
+            con_importes=False,
+            total_esperado=Decimal("300.00"),
+            total_declarado=Decimal("310.00"),
+            total_diferencia=Decimal("10.00"),
+        )
+        faltante = self.crear_importe(
+            cierre,
+            medio=CobroCuenta.Medio.EFECTIVO,
+            importe_declarado=Decimal("80.00"),
+            diferencia=Decimal("-20.00"),
+        )
+        sobrante = self.crear_importe(
+            cierre,
+            medio=CobroCuenta.Medio.TRANSFERENCIA,
+            importe_declarado=Decimal("130.00"),
+            diferencia=Decimal("30.00"),
+        )
+        exacto = self.crear_importe(cierre, medio=CobroCuenta.Medio.TARJETA)
+
+        self.assertEqual(faltante.diferencia, Decimal("-20.00"))
+        self.assertEqual(sobrante.diferencia, Decimal("30.00"))
+        self.assertEqual(exacto.diferencia, Decimal("0.00"))
+        self.assertEqual(cierre.importes.count(), 3)
+
+    def test_rechaza_diferencia_de_medio_incoherente(self):
+        cierre = self.crear_cierre(con_importes=False)
+
+        self.assertRechazado(
+            self.crear_importe,
+            cierre=cierre,
+            importe_declarado=Decimal("80.00"),
+            diferencia=Decimal("0.00"),
+        )
+        self.assertRechazado(
+            self.crear_importe,
+            cierre=cierre,
+            importe_declarado=Decimal("80.00"),
+            diferencia=Decimal("20.00"),
+        )
+        self.assertFalse(cierre.importes.exists())
+        self.completar_importes(cierre)
+
+    def test_rechaza_importes_esperado_y_declarado_negativos(self):
+        cierre = self.crear_cierre(con_importes=False)
+
+        self.assertRechazado(
+            self.crear_importe,
+            cierre=cierre,
+            importe_esperado=Decimal("-10.00"),
+            importe_declarado=Decimal("0.00"),
+            diferencia=Decimal("10.00"),
+        )
+        self.assertRechazado(
+            self.crear_importe,
+            cierre=cierre,
+            importe_esperado=Decimal("0.00"),
+            importe_declarado=Decimal("-10.00"),
+            diferencia=Decimal("-10.00"),
+        )
+        self.assertFalse(cierre.importes.exists())
+        self.completar_importes(cierre)
+
+    def test_rechaza_medio_invalido_en_postgresql(self):
+        cierre = self.crear_cierre(con_importes=False)
+
+        # create() no ejecuta full_clean(): la restricción la aplica la base.
+        self.assertRechazado(
+            self.crear_importe,
+            cierre=cierre,
+            medio="CHEQUE",
+        )
+        self.assertFalse(cierre.importes.exists())
+        self.completar_importes(cierre)
+
+    def test_rechaza_dos_filas_del_mismo_medio_en_un_cierre(self):
+        cierre = self.crear_cierre()
+
+        self.assertRechazado(
+            self.crear_importe,
+            cierre=cierre,
+            medio=CobroCuenta.Medio.EFECTIVO,
+        )
+        self.assertEqual(cierre.importes.count(), 3)
+
+    def test_permite_el_mismo_medio_en_cierres_distintos(self):
+        self.crear_cierre()
+        self.crear_cierre(mozo=self.otro_mozo)
+
+        self.assertEqual(ImporteCierreRecaudacionMozo.objects.count(), 6)
+        self.assertEqual(
+            ImporteCierreRecaudacionMozo.objects.filter(
+                medio=CobroCuenta.Medio.EFECTIVO,
+            ).count(),
+            2,
+        )
+
+    def test_registra_importes_en_cero(self):
+        cierre = self.crear_cierre(
+            con_importes=False,
+            cantidad_cobros=0,
+            total_esperado=Decimal("0.00"),
+            total_declarado=Decimal("0.00"),
+            total_diferencia=Decimal("0.00"),
+        )
+        for medio in CobroCuenta.Medio.values:
+            self.crear_importe(
+                cierre,
+                medio=medio,
+                importe_esperado=Decimal("0.00"),
+                importe_declarado=Decimal("0.00"),
+                diferencia=Decimal("0.00"),
+            )
+
+        self.assertEqual(cierre.importes.count(), 3)
+        self.assertFalse(
+            cierre.importes.exclude(importe_declarado=Decimal("0.00")).exists()
+        )
+
+    # Protección de claves foráneas
+
+    def test_no_se_puede_eliminar_un_cierre_con_importes(self):
+        cierre = self.crear_cierre()
+
+        with self.assertRaises(ProtectedError):
+            cierre.delete()
+
+    def test_no_se_pueden_eliminar_turno_ni_usuarios_de_un_cierre(self):
+        self.crear_cierre()
+
+        for protegido in (self.turno, self.mozo, self.barra_user):
+            with self.assertRaises(ProtectedError):
+                protegido.delete()
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 1)
+
+    # Compatibilidad con datos existentes
+
+    def test_cierre_en_turno_con_cobros_no_modifica_los_cobros(self):
+        mesa = Mesa.objects.create(numero=901)
+        cuenta = Cuenta.objects.create(
+            mesa=mesa,
+            mozo_responsable=self.mozo,
+            estado=Cuenta.Estado.CERRADA,
+        )
+        cobro = CobroCuenta.objects.create(
+            cuenta=cuenta,
+            mozo=self.mozo,
+            turno=self.turno,
+            total_cobrado=Decimal("1000.00"),
+            total_esperado=Decimal("1000.00"),
+            clave_idempotencia=uuid4(),
+        )
+        ImportePagoCuenta.objects.create(
+            cobro=cobro,
+            medio=CobroCuenta.Medio.EFECTIVO,
+            importe=Decimal("1000.00"),
+        )
+
+        cierre = self.crear_cierre(cantidad_cobros=1)
+
+        cobro.refresh_from_db()
+        self.assertEqual(cobro.turno, self.turno)
+        self.assertEqual(cobro.total_cobrado, Decimal("1000.00"))
+        self.assertEqual(cobro.importes.count(), 1)
+        self.assertEqual(list(self.turno.cobros.all()), [cobro])
+        self.assertEqual(list(self.turno.cierres_recaudacion.all()), [cierre])
+
+    def test_cobro_historico_sin_turno_no_requiere_cambios(self):
+        mesa = Mesa.objects.create(numero=902)
+        cuenta = Cuenta.objects.create(
+            mesa=mesa,
+            mozo_responsable=self.mozo,
+            estado=Cuenta.Estado.CERRADA,
+        )
+        historico = CobroCuenta.objects.create(
+            cuenta=cuenta,
+            mozo=self.mozo,
+            total_cobrado=Decimal("500.00"),
+            total_esperado=Decimal("500.00"),
+            clave_idempotencia=uuid4(),
+        )
+
+        self.crear_cierre()
+
+        historico.refresh_from_db()
+        self.assertIsNone(historico.turno)
+        self.assertEqual(CobroCuenta.objects.count(), 1)
+
+    def test_migracion_solo_crea_los_modelos_nuevos(self):
+        migracion = MigrationExecutor(connection).loader.disk_migrations[
+            ("pedidos", "0016_cierre_recaudacion_mozo")
+        ]
+
+        self.assertEqual(
+            [type(op).__name__ for op in migracion.operations].count(
+                "CreateModel"
+            ),
+            2,
+        )
+        self.assertEqual(
+            {
+                op.name
+                for op in migracion.operations
+                if type(op).__name__ == "CreateModel"
+            },
+            {"CierreRecaudacionMozo", "ImporteCierreRecaudacionMozo"},
+        )
+        self.assertEqual(
+            {type(op).__name__ for op in migracion.operations},
+            {"CreateModel", "AddConstraint", "RunSQL"},
+        )
+
+
+class CierreRecaudacionMozoInmutabilidadTests(
+    CierreRecaudacionMozoFixtures,
+    TestCase,
+):
+    def assertRechazadoPorTrigger(self, funcion):
+        with self.assertRaises(IntegrityError) as contexto:
+            with transaction.atomic():
+                funcion()
+        self.assertIn("inmutables", str(contexto.exception))
+
+    def crear_cierre_completo(self):
+        cierre = self.crear_cierre(
+            con_importes=False,
+            total_esperado=Decimal("300.00"),
+            total_declarado=Decimal("290.00"),
+            total_diferencia=Decimal("-10.00"),
+        )
+        for medio, declarado in zip(
+            CobroCuenta.Medio.values,
+            ("90.00", "100.00", "100.00"),
+        ):
+            self.crear_importe(
+                cierre,
+                medio=medio,
+                importe_declarado=Decimal(declarado),
+                diferencia=Decimal(declarado) - Decimal("100.00"),
+            )
+        return cierre
+
+    def test_se_puede_crear_cabecera_y_tres_importes(self):
+        cierre = self.crear_cierre_completo()
+
+        self.assertEqual(cierre.importes.count(), 3)
+
+    def test_update_de_cabecera_es_rechazado_y_no_altera_datos(self):
+        cierre = self.crear_cierre_completo()
+
+        self.assertRechazadoPorTrigger(
+            lambda: CierreRecaudacionMozo.objects.filter(pk=cierre.pk).update(
+                observaciones="Alterado",
+            )
+        )
+        cierre.observaciones = "Alterado"
+        self.assertRechazadoPorTrigger(cierre.save)
+
+        cierre.refresh_from_db()
+        self.assertEqual(cierre.observaciones, "")
+        self.assertEqual(cierre.total_diferencia, Decimal("-10.00"))
+
+    def test_update_de_mozo_o_turno_es_rechazado(self):
+        cierre = self.crear_cierre_completo()
+
+        self.assertRechazadoPorTrigger(
+            lambda: CierreRecaudacionMozo.objects.filter(pk=cierre.pk).update(
+                mozo=self.otro_mozo,
+            )
+        )
+        cierre.refresh_from_db()
+        self.assertEqual(cierre.mozo, self.mozo)
+
+    def test_delete_de_cabecera_es_rechazado_a_nivel_sql(self):
+        cierre = self.crear_cierre()
+
+        # Un DELETE crudo evita la protección de Django (PROTECT).
+        def borrar():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM pedidos_cierrerecaudacionmozo WHERE id = %s",
+                    [cierre.pk],
+                )
+
+        self.assertRechazadoPorTrigger(borrar)
+        self.assertTrue(
+            CierreRecaudacionMozo.objects.filter(pk=cierre.pk).exists()
+        )
+
+    def test_update_de_importe_es_rechazado_y_no_altera_datos(self):
+        cierre = self.crear_cierre_completo()
+        importe = cierre.importes.get(medio=CobroCuenta.Medio.EFECTIVO)
+
+        self.assertRechazadoPorTrigger(
+            lambda: ImporteCierreRecaudacionMozo.objects.filter(
+                pk=importe.pk,
+            ).update(
+                importe_declarado=Decimal("100.00"),
+                diferencia=Decimal("0.00"),
+            )
+        )
+
+        importe.refresh_from_db()
+        self.assertEqual(importe.importe_declarado, Decimal("90.00"))
+        self.assertEqual(importe.diferencia, Decimal("-10.00"))
+
+    def test_delete_de_importe_es_rechazado_a_nivel_sql(self):
+        cierre = self.crear_cierre_completo()
+        importe = cierre.importes.first()
+
+        def borrar():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM pedidos_importecierrerecaudacionmozo "
+                    "WHERE id = %s",
+                    [importe.pk],
+                )
+
+        self.assertRechazadoPorTrigger(borrar)
+        self.assertEqual(cierre.importes.count(), 3)
+
+    def test_delete_via_orm_tambien_es_rechazado(self):
+        cierre = self.crear_cierre()
+
+        # Con importes asociados, el ORM lo frena antes con ProtectedError.
+        with self.assertRaises(ProtectedError):
+            cierre.delete()
+        # El borrado crudo del ORM evita PROTECT y llega hasta el trigger.
+        self.assertRechazadoPorTrigger(
+            lambda: CierreRecaudacionMozo.objects.filter(
+                pk=cierre.pk,
+            )._raw_delete(using="default")
+        )
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 1)
+
+
+class CierreRecaudacionMozoIntegridadCommitTests(
+    CierreRecaudacionMozoFixtures,
+    TransactionTestCase,
+):
+    """COMMIT real: la validación de los tres importes es diferida."""
+
+    TABLA_CABECERA = "pedidos_cierrerecaudacionmozo"
+    TABLA_IMPORTE = "pedidos_importecierrerecaudacionmozo"
+
+    def crear_cierre_con_filas(self, esperado, declarado, filas):
+        esperado, declarado = Decimal(esperado), Decimal(declarado)
+        cierre = self.crear_cierre(
+            con_importes=False,
+            total_esperado=esperado,
+            total_declarado=declarado,
+            total_diferencia=declarado - esperado,
+        )
+        for medio, esp, dec in filas:
+            self.crear_importe(
+                cierre,
+                medio=medio,
+                importe_esperado=Decimal(esp),
+                importe_declarado=Decimal(dec),
+                diferencia=Decimal(dec) - Decimal(esp),
+            )
+        return cierre
+
+    def assertCommitRechazado(self, funcion, fragmento):
+        with self.assertRaises(IntegrityError) as contexto:
+            with transaction.atomic():
+                funcion()
+        self.assertIn(fragmento, str(contexto.exception))
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 0)
+        self.assertEqual(ImporteCierreRecaudacionMozo.objects.count(), 0)
+
+    def assertSqlRechazado(self, sql, parametros=None):
+        with self.assertRaises(DatabaseError) as contexto:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(sql, parametros)
+        return str(contexto.exception)
+
+    def foto_de_datos(self):
+        return (
+            list(CierreRecaudacionMozo.objects.values()),
+            list(ImporteCierreRecaudacionMozo.objects.values()),
+        )
+
+    # COMMIT correcto
+
+    def test_commit_con_cabecera_y_tres_importes(self):
+        with transaction.atomic():
+            cierre = self.crear_cierre_con_filas(
+                "300.00",
+                "290.00",
+                [
+                    (CobroCuenta.Medio.EFECTIVO, "100.00", "90.00"),
+                    (CobroCuenta.Medio.TRANSFERENCIA, "100.00", "100.00"),
+                    (CobroCuenta.Medio.TARJETA, "100.00", "100.00"),
+                ],
+            )
+
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 1)
+        self.assertEqual(cierre.importes.count(), 3)
+
+    def test_commit_con_tres_medios_en_cero(self):
+        with transaction.atomic():
+            cierre = self.crear_cierre(
+                cantidad_cobros=0,
+                total_esperado=Decimal("0.00"),
+                total_declarado=Decimal("0.00"),
+                total_diferencia=Decimal("0.00"),
+            )
+
+        self.assertEqual(cierre.importes.count(), 3)
+        self.assertFalse(
+            cierre.importes.exclude(importe_declarado=Decimal("0.00")).exists()
+        )
+
+    # COMMIT rechazado
+
+    def test_commit_rechaza_cabecera_sin_importes(self):
+        self.assertCommitRechazado(
+            lambda: self.crear_cierre(con_importes=False),
+            "exactamente tres importes",
+        )
+
+    def test_commit_rechaza_uno_o_dos_importes(self):
+        for cantidad in (1, 2):
+            with self.subTest(importes=cantidad):
+                filas = [
+                    (medio, "0.00", "0.00")
+                    for medio in list(CobroCuenta.Medio.values)[:cantidad]
+                ]
+                self.assertCommitRechazado(
+                    lambda: self.crear_cierre_con_filas("0.00", "0.00", filas),
+                    "exactamente tres importes",
+                )
+
+    def test_commit_rechaza_suma_esperada_inconsistente(self):
+        self.assertCommitRechazado(
+            lambda: self.crear_cierre_con_filas(
+                "200.00",
+                "200.00",
+                [
+                    (CobroCuenta.Medio.EFECTIVO, "100.00", "100.00"),
+                    (CobroCuenta.Medio.TRANSFERENCIA, "0.00", "0.00"),
+                    (CobroCuenta.Medio.TARJETA, "0.00", "0.00"),
+                ],
+            ),
+            "importe_esperado",
+        )
+
+    def test_commit_rechaza_suma_declarada_inconsistente(self):
+        self.assertCommitRechazado(
+            lambda: self.crear_cierre_con_filas(
+                "100.00",
+                "90.00",
+                [
+                    (CobroCuenta.Medio.EFECTIVO, "100.00", "100.00"),
+                    (CobroCuenta.Medio.TRANSFERENCIA, "0.00", "0.00"),
+                    (CobroCuenta.Medio.TARJETA, "0.00", "0.00"),
+                ],
+            ),
+            "importe_declarado",
+        )
+
+    def test_diferencias_inconsistentes_son_rechazadas(self):
+        # Cabecera: lo rechaza la restricción CHECK al insertar.
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.crear_cierre(
+                    con_importes=False,
+                    total_declarado=Decimal("900.00"),
+                    total_diferencia=Decimal("0.00"),
+                )
+        # Importe: idem, aun dentro de una transacción con cabecera válida.
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                cierre = self.crear_cierre(con_importes=False)
+                self.crear_importe(
+                    cierre,
+                    importe_declarado=Decimal("80.00"),
+                    diferencia=Decimal("0.00"),
+                )
+
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 0)
+        self.assertEqual(ImporteCierreRecaudacionMozo.objects.count(), 0)
+
+    def test_commit_rechazado_no_modifica_datos_confirmados(self):
+        with transaction.atomic():
+            self.crear_cierre()
+        antes = self.foto_de_datos()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.crear_cierre(con_importes=False, mozo=self.otro_mozo)
+
+        self.assertEqual(self.foto_de_datos(), antes)
+
+    def test_rollback_de_la_creacion_inicial_no_deja_datos_parciales(self):
+        with self.assertRaises(RuntimeError):
+            with transaction.atomic():
+                self.crear_cierre()
+                raise RuntimeError("falla posterior a la creación")
+
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 0)
+        self.assertEqual(ImporteCierreRecaudacionMozo.objects.count(), 0)
+
+    # Cierre ya confirmado
+
+    def test_importe_adicional_posterior_es_rechazado_por_sql_directo(self):
+        with transaction.atomic():
+            cierre = self.crear_cierre()
+        antes = self.foto_de_datos()
+        insertar = (
+            f"INSERT INTO {self.TABLA_IMPORTE} "
+            "(cierre_id, medio, importe_esperado, importe_declarado, diferencia) "
+            "VALUES (%s, %s, 0, 0, 0)"
+        )
+
+        # Tres medios válidos ya existentes (unicidad), uno inexistente
+        # (CHECK) y uno vacío: no cabe un cuarto importe.
+        for medio in (*CobroCuenta.Medio.values, "CHEQUE", ""):
+            with self.subTest(medio=medio):
+                self.assertSqlRechazado(insertar, [cierre.pk, medio])
+
+        self.assertEqual(self.foto_de_datos(), antes)
+
+    def test_update_y_delete_sobre_cierre_confirmado_son_rechazados(self):
+        with transaction.atomic():
+            cierre = self.crear_cierre()
+        antes = self.foto_de_datos()
+        sentencias = (
+            f"UPDATE {self.TABLA_CABECERA} SET observaciones = 'alterado'",
+            f"DELETE FROM {self.TABLA_CABECERA}",
+            f"UPDATE {self.TABLA_IMPORTE} SET importe_declarado = 1",
+            f"DELETE FROM {self.TABLA_IMPORTE}",
+        )
+
+        for sql in sentencias:
+            with self.subTest(sql=sql):
+                self.assertIn("inmutables", self.assertSqlRechazado(sql))
+
+        self.assertEqual(self.foto_de_datos(), antes)
+        self.assertEqual(cierre.importes.count(), 3)
+
+    def test_truncate_de_cualquiera_de_las_tablas_es_rechazado(self):
+        with transaction.atomic():
+            self.crear_cierre()
+        antes = self.foto_de_datos()
+        sentencias = (
+            f"TRUNCATE TABLE {self.TABLA_IMPORTE}",
+            f"TRUNCATE TABLE {self.TABLA_CABECERA} CASCADE",
+            f"TRUNCATE TABLE {self.TABLA_CABECERA}, {self.TABLA_IMPORTE}",
+            f"TRUNCATE TABLE {self.TABLA_CABECERA} RESTART IDENTITY CASCADE",
+        )
+
+        for sql in sentencias:
+            with self.subTest(sql=sql):
+                self.assertIn("inmutables", self.assertSqlRechazado(sql))
+
+        self.assertEqual(self.foto_de_datos(), antes)
+
+
+class CierreRecaudacionMozoMigracionReversibleTests(TransactionTestCase):
+    objetos_sql = """
+        SELECT
+            (SELECT count(*) FROM pg_proc
+              WHERE proname LIKE 'pedidos\\_%cierre\\_recaudacion%'),
+            (SELECT count(*) FROM pg_trigger
+              WHERE tgname LIKE 'pedidos\\_%cierre\\_recaudacion%')
+    """
+
+    def contar_objetos(self):
+        with connection.cursor() as cursor:
+            cursor.execute(self.objetos_sql)
+            return cursor.fetchone()
+
+    def migrar(self, destino):
+        executor = MigrationExecutor(connection)
+        executor.migrate([("pedidos", destino)])
+
+    def test_migracion_es_reversible_y_no_deja_objetos_propios(self):
+        destinos_originales = MigrationExecutor(connection).loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(destinos_originales))
+        # 2 funciones (rechazo e integridad); 5 triggers (UPDATE/DELETE por
+        # tabla, integridad diferida y TRUNCATE por tabla).
+        self.assertEqual(self.contar_objetos(), (2, 5))
+
+        self.migrar("0015_turno_y_cobro_turno")
+        self.assertEqual(self.contar_objetos(), (0, 0))
+
+        self.migrar("0016_cierre_recaudacion_mozo")
+        self.assertEqual(self.contar_objetos(), (2, 5))
+
+
+class CierreRecaudacionServicioFixtures(CierreRecaudacionMozoFixtures):
+    def setUp(self):
+        super().setUp()
+        self.turno_anterior = self.turno
+        self.turno = self.crear_turno(Turno.Tipo.TURNO_2)
+        self.clave = uuid4()
+        self.declarados = {
+            "EFECTIVO": Decimal("0.00"),
+            "TRANSFERENCIA": Decimal("0.00"),
+            "TARJETA": Decimal("0.00"),
+        }
+
+    def confirmar(self, **cambios):
+        datos = {
+            "mozo": self.mozo,
+            "confirmado_por": self.barra_user,
+            "clave_idempotencia": self.clave,
+            "importes_declarados": self.declarados,
+        }
+        datos.update(cambios)
+        return confirmar_cierre_recaudacion_mozo(**datos)
+
+    def crear_cobro_servicio(self, numero, mozo, turno, importes):
+        mesa = Mesa.objects.create(numero=numero)
+        cuenta = Cuenta.objects.create(
+            mesa=mesa, mozo_responsable=mozo, estado=Cuenta.Estado.CERRADA,
+        )
+        total = sum(importes.values(), Decimal("0.00"))
+        cobro = CobroCuenta.objects.create(
+            cuenta=cuenta, mozo=mozo, turno=turno,
+            total_cobrado=total, total_esperado=total, clave_idempotencia=uuid4(),
+        )
+        for medio, importe in importes.items():
+            ImportePagoCuenta.objects.create(cobro=cobro, medio=medio, importe=importe)
+        return cobro
+
+
+class HistorialRecaudacionAPITests(CierreRecaudacionServicioFixtures, APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.admin = User.objects.create_user(username="hist_admin", rol=User.Rol.ADMINISTRADOR)
+        self.cocina = User.objects.create_user(username="hist_cocina", rol=User.Rol.COCINA)
+        apertura = datetime(2025, 1, 2, 2, 0, tzinfo=datetime_timezone.utc)
+        self.turno_anterior.fecha_apertura = apertura
+        self.turno_anterior.fecha_cierre = apertura + timedelta(hours=2)
+        self.turno_anterior.importe_inicial_caja = Decimal("50.00")
+        self.turno_anterior.cierre_general = {
+            "esperados": {"EFECTIVO": "10.00", "TRANSFERENCIA": "20.00", "TARJETA": "0.00"},
+            "declarados": {"EFECTIVO": "9.00", "TRANSFERENCIA": "22.00", "TARJETA": "0.00"},
+            "diferencias": {"EFECTIVO": "-1.00", "TRANSFERENCIA": "2.00", "TARJETA": "0.00"},
+            "revision": "privada",
+        }
+        self.turno_anterior.save()
+        self.cierre = self.crear_cierre(
+            con_importes=False,
+            turno=self.turno_anterior,
+            fecha_confirmacion=apertura + timedelta(minutes=30),
+            total_esperado=Decimal("1000.00"),
+            total_declarado=Decimal("900.00"),
+            total_diferencia=Decimal("-100.00"),
+        )
+        for medio, esperado, declarado in (
+            ("EFECTIVO", "700.00", "600.00"),
+            ("TRANSFERENCIA", "300.00", "300.00"),
+            ("TARJETA", "0.00", "0.00"),
+        ):
+            self.crear_importe(
+                self.cierre, medio=medio,
+                importe_esperado=Decimal(esperado),
+                importe_declarado=Decimal(declarado),
+                diferencia=Decimal(declarado) - Decimal(esperado),
+            )
+        self.crear_cobro_servicio(
+            91, self.mozo, self.turno,
+            {"EFECTIVO": Decimal("10.00"), "TRANSFERENCIA": Decimal("2.00")},
+        )
+        self.crear_cobro_servicio(92, self.otro_mozo, self.turno, {"TARJETA": Decimal("3.00")})
+        self.client.force_authenticate(self.admin)
+
+    def test_acceso_restringido_y_solo_lectura(self):
+        urls = [
+            reverse("historial-turnos"),
+            reverse("historial-turno", args=[self.turno_anterior.pk]),
+            reverse("historial-cierres"),
+            reverse("historial-cierre", args=[self.cierre.pk]),
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 200)
+                for method in ("post", "put", "patch", "delete"):
+                    self.assertEqual(getattr(self.client, method)(url, {}, format="json").status_code, 405)
+                for user in (self.mozo, self.barra_user, self.cocina):
+                    self.client.force_authenticate(user)
+                    self.assertEqual(self.client.get(url).status_code, 403)
+                self.client.force_authenticate(None)
+                self.assertIn(self.client.get(url).status_code, (401, 403))
+                self.client.force_authenticate(self.admin)
+        self.cierre.refresh_from_db()
+        self.assertEqual(self.cierre.total_declarado, Decimal("900.00"))
+
+    def test_cierre_y_turno_cerrado_conservan_datos_historicos(self):
+        cierre = self.client.get(reverse("historial-cierre", args=[self.cierre.pk])).data
+        self.assertEqual(cierre["estado"], "CONFIRMADO")
+        self.assertEqual(cierre["cantidad_cobros"], 2)
+        self.assertEqual(cierre["total_esperado"], "1000.00")
+        self.assertEqual(cierre["total_declarado"], "900.00")
+        self.assertEqual(cierre["total_diferencia"], "-100.00")
+        importes = {item["medio"]: item for item in cierre["importes"]}
+        self.assertEqual(set(importes), set(CobroCuenta.Medio.values))
+        self.assertEqual(importes["EFECTIVO"]["diferencia"], "-100.00")
+        self.assertEqual(importes["TRANSFERENCIA"]["importe_esperado"], "300.00")
+        self.assertEqual(importes["TRANSFERENCIA"]["importe_declarado"], "300.00")
+        self.assertEqual(importes["TARJETA"]["importe_declarado"], "0.00")
+        turno = self.client.get(reverse("historial-turno", args=[self.turno_anterior.pk])).data
+        self.assertEqual(turno["importe_inicial_caja"], "50.00")
+        self.assertEqual(turno["cantidad_cierres"], 1)
+        self.assertFalse(turno["recaudacion"]["parcial"])
+        self.assertEqual(turno["recaudacion"]["totales"]["declarados"], "31.00")
+        self.assertEqual(turno["recaudacion"]["totales"]["diferencias"], "1.00")
+        self.assertEqual(turno["recaudacion"]["esperados"]["TRANSFERENCIA"], "20.00")
+        self.assertNotIn("revision", turno["recaudacion"])
+        self.assertEqual(turno["cierres"][0]["id"], self.cierre.pk)
+
+    def test_turno_abierto_muestra_parciales_sin_duplicar_cobros(self):
+        self.crear_cierre(turno=self.turno, total_declarado=Decimal("900.00"),
+                          total_diferencia=Decimal("-100.00"))
+        turno = self.client.get(reverse("historial-turno", args=[self.turno.pk])).data
+        self.assertTrue(turno["recaudacion"]["parcial"])
+        self.assertEqual(turno["recaudacion"]["esperados"],
+                         {"EFECTIVO": "10.00", "TRANSFERENCIA": "2.00", "TARJETA": "3.00"})
+        self.assertEqual(turno["recaudacion"]["totales"]["esperados"], "15.00")
+        self.assertEqual(turno["recaudacion"]["totales"]["declarados"], "900.00")
+        self.assertEqual(turno["mozos_sin_cierre"][0]["mozo_id"], self.otro_mozo.pk)
+        self.assertEqual(turno["mozos_sin_cierre"][0]["cantidad_cobros"], 1)
+        self.assertEqual(turno["cantidad_cierres"], 1)
+
+    def test_turno_antiguo_sin_resumen_no_se_reconstruye(self):
+        self.turno_anterior.cierre_general = None
+        self.turno_anterior.save(update_fields=["cierre_general"])
+        response = self.client.get(reverse("historial-turno", args=[self.turno_anterior.pk]))
+        self.assertIsNone(response.data["recaudacion"])
+        self.assertEqual(len(response.data["cierres"]), 1)
+
+    def test_filtros_de_fecha_local_turno_mozo_y_estado(self):
+        filtros = {"desde": "2025-01-01", "hasta": "2025-01-01",
+                   "turno": self.turno_anterior.pk, "mozo": self.mozo.pk}
+        response = self.client.get(reverse("historial-cierres"), filtros)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"][0]["id"], self.cierre.pk)
+        response = self.client.get(reverse("historial-cierres"), {**filtros, "mozo": self.otro_mozo.pk})
+        self.assertEqual(response.data["count"], 0)
+        response = self.client.get(reverse("historial-turnos"), {
+            "desde": "2025-01-01", "hasta": "2025-01-01", "estado": "CERRADO",
+        })
+        self.assertEqual([item["id"] for item in response.data["results"]], [self.turno_anterior.pk])
+        self.assertEqual(self.client.get(reverse("historial-turnos"), {"estado": "ABIERTO"}).data["count"], 1)
+        self.assertEqual(self.client.get(reverse("historial-cierres"), {
+            "desde": "2025-01-02", "hasta": "2025-01-01",
+        }).status_code, 400)
+        self.assertEqual(self.client.get(reverse("historial-turnos"), {"turno": "invalido"}).status_code, 400)
+
+    def test_fecha_de_apertura_y_tipo_con_turno_que_cruza_medianoche(self):
+        segundo = self.crear_turno(Turno.Tipo.TURNO_1, cerrado=True)
+        segundo.fecha_apertura = self.turno_anterior.fecha_apertura + timedelta(minutes=10)
+        segundo.save(update_fields=["fecha_apertura"])
+        tarde = self.crear_turno(Turno.Tipo.TURNO_2, cerrado=True)
+        tarde.fecha_apertura = self.turno_anterior.fecha_apertura + timedelta(minutes=20)
+        tarde.save(update_fields=["fecha_apertura"])
+        cierre = self.crear_cierre(
+            turno=self.turno_anterior, mozo=self.otro_mozo,
+            fecha_confirmacion=self.turno_anterior.fecha_apertura + timedelta(hours=2),
+        )
+        filtros = {"desde": "2025-01-01", "hasta": "2025-01-01"}
+        manana = self.client.get(reverse("historial-turnos"), {**filtros, "tipo_turno": "TURNO_1"})
+        self.assertEqual({row["id"] for row in manana.data["results"]},
+                         {self.turno_anterior.pk, segundo.pk})
+        noche = self.client.get(reverse("historial-turnos"), {**filtros, "tipo_turno": "TURNO_2"})
+        self.assertEqual([row["id"] for row in noche.data["results"]], [tarde.pk])
+        detalle = self.client.get(reverse("historial-turno", args=[self.turno_anterior.pk])).data
+        self.assertEqual({item["id"] for item in detalle["cierres"]}, {self.cierre.pk, cierre.pk})
+        self.assertEqual(detalle["recaudacion"]["totales"]["declarados"], "31.00")
+        dia_siguiente = self.client.get(reverse("historial-turnos"), {
+            "desde": "2025-01-02", "hasta": "2025-01-02", "tipo_turno": "TURNO_1",
+        })
+        self.assertNotIn(self.turno_anterior.pk, [row["id"] for row in dia_siguiente.data["results"]])
+        self.assertEqual(self.client.get(reverse("historial-turnos"), {
+            "tipo_turno": "1",
+        }).status_code, 400)
+
+    def test_paginacion_independiente_por_tipo_en_la_misma_fecha(self):
+        for _ in range(21):
+            turno = self.crear_turno(Turno.Tipo.TURNO_1, cerrado=True)
+            turno.fecha_apertura = self.turno_anterior.fecha_apertura
+            turno.save(update_fields=["fecha_apertura"])
+        filtros = {"desde": "2025-01-01", "hasta": "2025-01-01", "tipo_turno": "TURNO_1"}
+        first = self.client.get(reverse("historial-turnos"), filtros).data
+        second = self.client.get(reverse("historial-turnos"), {**filtros, "page": 2}).data
+        self.assertEqual(first["count"], 22)
+        self.assertEqual(len(first["results"]), 20)
+        self.assertEqual(len(second["results"]), 2)
+        ids = [row["id"] for row in first["results"] + second["results"]]
+        self.assertEqual(len(set(ids)), 22)
+        self.assertTrue(all(row["tipo_turno"] == "TURNO_1"
+                            for row in first["results"] + second["results"]))
+        otro_tipo = self.client.get(reverse("historial-turnos"), {
+            **filtros, "tipo_turno": "TURNO_2",
+        }).data
+        self.assertEqual(otro_tipo["count"], 0)
+
+    def test_paginacion_y_orden_descendente(self):
+        for _ in range(21):
+            self.crear_turno(Turno.Tipo.TURNO_1, cerrado=True)
+        first = self.client.get(reverse("historial-turnos"))
+        self.assertEqual(first.data["count"], 23)
+        self.assertEqual(len(first.data["results"]), 20)
+        self.assertIsNotNone(first.data["next"])
+        second = self.client.get(reverse("historial-turnos"), {"page": 2})
+        self.assertEqual(len(second.data["results"]), 3)
+        self.assertIsNotNone(second.data["previous"])
+        ids = [row["id"] for row in first.data["results"] + second.data["results"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(ids[-1], self.turno_anterior.pk)
+
+    def test_paginacion_de_cierres_y_consultas_acotadas(self):
+        for _ in range(21):
+            turno = self.crear_turno(Turno.Tipo.TURNO_1, cerrado=True)
+            self.crear_cierre(turno=turno)
+        with self.assertNumQueries(3):
+            first = self.client.get(reverse("historial-cierres"))
+        self.assertEqual(first.data["count"], 22)
+        self.assertEqual(len(first.data["results"]), 20)
+        self.assertIsNotNone(first.data["next"])
+        second = self.client.get(reverse("historial-cierres"), {"page": 2})
+        self.assertEqual(len(second.data["results"]), 2)
+        self.assertIsNotNone(second.data["previous"])
+        ids = [row["id"] for row in first.data["results"] + second.data["results"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(ids[-1], self.cierre.pk)
+
+
+class CierreRecaudacionServicioTests(CierreRecaudacionServicioFixtures, TestCase):
+    def test_importes_reales_aislados_por_mozo_y_turno_y_diferencias(self):
+        self.crear_cobro_servicio(201, self.mozo, self.turno, {
+            "EFECTIVO": Decimal("70.00"), "TARJETA": Decimal("30.00"),
+        })
+        self.crear_cobro_servicio(202, self.mozo, self.turno, {
+            "TRANSFERENCIA": Decimal("20.00"),
+        })
+        self.crear_cobro_servicio(203, self.otro_mozo, self.turno, {
+            "EFECTIVO": Decimal("999.00"),
+        })
+        self.crear_cobro_servicio(204, self.mozo, self.turno_anterior, {
+            "EFECTIVO": Decimal("999.00"),
+        })
+        self.crear_cobro_servicio(205, self.mozo, None, {
+            "EFECTIVO": Decimal("999.00"),
+        })
+        cierre = self.confirmar(importes_declarados={
+            "EFECTIVO": "60.00", "TRANSFERENCIA": "25.00", "TARJETA": "30.00",
+        })
+        self.assertEqual(cierre.cantidad_cobros, 2)
+        self.assertEqual(
+            (cierre.total_esperado, cierre.total_declarado, cierre.total_diferencia),
+            (Decimal("120.00"), Decimal("115.00"), Decimal("-5.00")),
+        )
+        self.assertEqual(
+            {i.medio: (i.importe_esperado, i.importe_declarado, i.diferencia)
+             for i in cierre.importes.all()},
+            {
+                "EFECTIVO": (Decimal("70"), Decimal("60"), Decimal("-10")),
+                "TRANSFERENCIA": (Decimal("20"), Decimal("25"), Decimal("5")),
+                "TARJETA": (Decimal("30"), Decimal("30"), Decimal("0")),
+            },
+        )
+        self.assertEqual(cierre.observaciones, "")
+
+    def test_sin_actividad_no_crea_cierre_automaticamente_y_admite_ceros(self):
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+        cierre = self.confirmar()
+        self.assertEqual(cierre.cantidad_cobros, 0)
+        self.assertEqual(cierre.total_esperado, 0)
+        self.assertEqual(cierre.total_declarado, 0)
+        self.assertEqual(cierre.importes.count(), 3)
+
+    def test_cobro_en_cero_cuenta_y_sobrante_no_exige_observacion(self):
+        self.crear_cobro_servicio(208, self.mozo, self.turno, {})
+        cierre = self.confirmar(importes_declarados={
+            **self.declarados, "EFECTIVO": "5.00",
+        })
+        self.assertEqual(cierre.cantidad_cobros, 1)
+        self.assertEqual(cierre.total_diferencia, Decimal("5.00"))
+        self.assertEqual(cierre.observaciones, "")
+
+    def test_rechaza_cuentas_abiertas_solo_del_mozo(self):
+        mesa = Mesa.objects.create(numero=206)
+        cuenta = Cuenta.objects.create(mesa=mesa, mozo_responsable=self.mozo)
+        with self.assertRaises(CierreRecaudacionConflict):
+            self.confirmar()
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+        cuenta.mozo_responsable = self.otro_mozo
+        cuenta.save(update_fields=["mozo_responsable"])
+        self.assertIsNotNone(self.confirmar())
+
+    def test_rechaza_cuenta_cerrada_sin_cobro(self):
+        mesa = Mesa.objects.create(numero=211)
+        Cuenta.objects.create(
+            mesa=mesa, mozo_responsable=self.mozo, estado=Cuenta.Estado.CERRADA,
+        )
+        with self.assertRaises(CierreRecaudacionConflict):
+            self.confirmar()
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+
+    def test_idempotencia_conflictos_y_reintento_con_turno_cerrado(self):
+        cierre = self.confirmar()
+        self.turno.estado = Turno.Estado.CERRADO
+        self.turno.fecha_cierre = timezone.now()
+        self.turno.cerrado_por = self.barra_user
+        self.turno.save(update_fields=["estado", "fecha_cierre", "cerrado_por"])
+        self.assertEqual(self.confirmar().pk, cierre.pk)
+        with self.assertRaises(CierreRecaudacionConflict):
+            self.confirmar(observaciones="Cambio")
+        with self.assertRaises(CierreRecaudacionConflict):
+            self.confirmar(importes_declarados={
+                **self.declarados, "EFECTIVO": "1.00",
+            })
+        with self.assertRaises(CierreRecaudacionConflict):
+            self.confirmar(mozo=self.otro_mozo)
+
+    def test_nueva_clave_no_duplica_cierre(self):
+        self.confirmar()
+        with self.assertRaises(CierreRecaudacionConflict):
+            self.confirmar(clave_idempotencia=uuid4())
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 1)
+
+    def test_rechaza_datos_invalidos_y_roles_incorrectos(self):
+        for importes in [
+            {}, {**self.declarados, "OTRO": 0},
+            {**self.declarados, "EFECTIVO": "-0.01"},
+            {**self.declarados, "EFECTIVO": "0.001"},
+            {**self.declarados, "EFECTIVO": "NaN"},
+            {**self.declarados, "EFECTIVO": "10000000000.00"},
+        ]:
+            with self.subTest(importes=importes), self.assertRaises(ValidationError):
+                self.confirmar(importes_declarados=importes)
+        with self.assertRaises(ValidationError):
+            self.confirmar(mozo=self.barra_user)
+        with self.assertRaises(ValidationError):
+            self.confirmar(confirmado_por=self.mozo)
+        with self.assertRaises(ValidationError):
+            self.confirmar(clave_idempotencia="invalida")
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+
+    def test_sin_turno_abierto_rechaza_cierre_nuevo(self):
+        self.turno.estado = Turno.Estado.CERRADO
+        self.turno.fecha_cierre = timezone.now()
+        self.turno.cerrado_por = self.barra_user
+        self.turno.save(update_fields=["estado", "fecha_cierre", "cerrado_por"])
+        with self.assertRaises(CierreRecaudacionConflict):
+            self.confirmar()
+
+    def test_error_al_insertar_importes_revierte_cabecera(self):
+        with patch.object(
+            ImporteCierreRecaudacionMozo.objects, "bulk_create",
+            side_effect=RuntimeError("error de inserción"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.confirmar()
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+
+    def test_cierre_impide_asignar_una_cuenta_nueva_al_mozo(self):
+        from .serializers import crear_pedido_para_cuenta
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        self.confirmar()
+        mesa = Mesa.objects.create(numero=207)
+        cuenta = Cuenta.objects.create(mesa=mesa)
+        with self.assertRaises(DRFValidationError), transaction.atomic():
+            mesa = Mesa.objects.select_for_update().get(pk=mesa.pk)
+            cuenta = Cuenta.objects.select_for_update().get(pk=cuenta.pk)
+            crear_pedido_para_cuenta(cuenta, mesa, [], self.mozo)
+        cuenta.refresh_from_db()
+        self.assertIsNone(cuenta.mozo_responsable_id)
+
+    def test_cierre_impide_cobro_posterior(self):
+        self.confirmar()
+        mesa = Mesa.objects.create(numero=209)
+        cuenta = Cuenta.objects.create(mesa=mesa, mozo_responsable=self.mozo)
+        client = APIClient()
+        client.force_authenticate(user=self.mozo)
+        response = client.post(
+            reverse("cuenta-cobrar", args=[cuenta.pk]),
+            {"clave_idempotencia": str(uuid4()), "total_esperado": "0.00", "importes": []},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertFalse(CobroCuenta.objects.filter(cuenta=cuenta).exists())
+        cuenta.refresh_from_db()
+        self.assertEqual(cuenta.estado, Cuenta.Estado.ABIERTA)
+
+
+class CierreRecaudacionServicioConcurrenteTests(
+    CierreRecaudacionServicioFixtures, TransactionTestCase,
+):
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_dos_confirmaciones_concurrentes_son_idempotentes(self):
+        barrier = Barrier(2)
+        resultados = []
+        errores = []
+
+        def confirmar():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                resultados.append(self.confirmar().pk)
+            except Exception as exc:
+                errores.append(exc)
+            finally:
+                close_old_connections()
+
+        hilos = [Thread(target=confirmar) for _ in range(2)]
+        for hilo in hilos:
+            hilo.start()
+        for hilo in hilos:
+            hilo.join(timeout=15)
+        self.assertFalse(any(hilo.is_alive() for hilo in hilos))
+        self.assertEqual(errores, [])
+        self.assertEqual(len(resultados), 2)
+        self.assertEqual(len(set(resultados)), 1)
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 1)
+        self.assertEqual(ImporteCierreRecaudacionMozo.objects.count(), 3)
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_asignacion_concurrente_bloquea_cierre_con_cuenta_abierta(self):
+        from .serializers import crear_pedido_para_cuenta
+        from .services import turno_abierto_bloqueado
+
+        mesa = Mesa.objects.create(numero=210)
+        cuenta = Cuenta.objects.create(mesa=mesa)
+        categoria = Categoria.objects.create(nombre="Cierre servicio")
+        producto = Producto.objects.create(
+            nombre="Producto cierre", precio=Decimal("10.00"),
+            categoria=categoria, sector_destino=self.barra_user.sector,
+        )
+        turno_bloqueado = Event()
+        liberar = Event()
+        inicio_cierre = Event()
+        errores = []
+        resultados = []
+
+        def esperar_con_turno_bloqueado():
+            turno = turno_abierto_bloqueado()
+            turno_bloqueado.set()
+            if not liberar.wait(timeout=10):
+                raise TimeoutError("No se liberó la asignación.")
+            return turno
+
+        def asignar():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    mesa_bloqueada = Mesa.objects.select_for_update().get(pk=mesa.pk)
+                    cuenta_bloqueada = Cuenta.objects.select_for_update().get(pk=cuenta.pk)
+                    crear_pedido_para_cuenta(
+                        cuenta_bloqueada, mesa_bloqueada,
+                        [{"producto": producto, "cantidad": 1}], self.mozo,
+                    )
+            except Exception as exc:
+                errores.append(exc)
+            finally:
+                close_old_connections()
+
+        def cerrar():
+            close_old_connections()
+            try:
+                inicio_cierre.set()
+                self.confirmar()
+                resultados.append("confirmado")
+            except CierreRecaudacionConflict:
+                resultados.append("cuenta abierta")
+            except Exception as exc:
+                errores.append(exc)
+            finally:
+                close_old_connections()
+
+        with patch("pedidos.serializers.turno_abierto_bloqueado", esperar_con_turno_bloqueado):
+            hilo_asignar = Thread(target=asignar)
+            hilo_cerrar = Thread(target=cerrar)
+            hilo_asignar.start()
+            try:
+                self.assertTrue(turno_bloqueado.wait(timeout=5))
+                hilo_cerrar.start()
+                self.assertTrue(inicio_cierre.wait(timeout=5))
+            finally:
+                liberar.set()
+                hilo_asignar.join(timeout=15)
+                if hilo_cerrar.ident is not None:
+                    hilo_cerrar.join(timeout=15)
+        self.assertFalse(hilo_asignar.is_alive())
+        self.assertFalse(hilo_cerrar.is_alive())
+        self.assertEqual(errores, [])
+        self.assertEqual(resultados, ["cuenta abierta"])
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+
+
+class CierreGeneralConcurrenteTests(CierreRecaudacionServicioFixtures, TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_creacion_de_cuenta_concurrente_bloquea_el_cierre(self):
+        mesa = Mesa.objects.create(numero=900)
+        revision = resumen_cierre_general(self.turno)["revision"]
+        inicio = Event()
+        terminado = Event()
+        resultados = []
+
+        def cerrar():
+            close_old_connections()
+            try:
+                inicio.set()
+                confirmar_cierre_general(
+                    turno_id=self.turno.pk, confirmado_por=self.barra_user,
+                    revision=revision,
+                )
+                resultados.append("cerrado")
+            except CierreRecaudacionConflict:
+                resultados.append("pendiente")
+            except Exception as exc:
+                resultados.append(exc)
+            finally:
+                close_old_connections()
+                terminado.set()
+
+        hilo = Thread(target=cerrar)
+        try:
+            with transaction.atomic():
+                Mesa.objects.select_for_update().get(pk=mesa.pk)
+                hilo.start()
+                self.assertTrue(inicio.wait(timeout=5))
+                self.assertFalse(terminado.wait(timeout=0.5))
+                Cuenta.objects.create(mesa=mesa)
+        finally:
+            hilo.join(timeout=15)
+        self.assertFalse(hilo.is_alive())
+        self.assertEqual(resultados, ["pendiente"])
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.Estado.ABIERTO)
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_confirmaciones_concurrentes_son_idempotentes(self):
+        revision = resumen_cierre_general(self.turno)["revision"]
+        barrier = Barrier(2)
+        resultados = []
+        errores = []
+
+        def cerrar():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                turno = confirmar_cierre_general(
+                    turno_id=self.turno.pk, confirmado_por=self.barra_user, revision=revision,
+                )
+                resultados.append(turno.cierre_general)
+            except Exception as exc:
+                errores.append(exc)
+            finally:
+                close_old_connections()
+
+        hilos = [Thread(target=cerrar) for _ in range(2)]
+        for hilo in hilos:
+            hilo.start()
+        for hilo in hilos:
+            hilo.join(timeout=15)
+        self.assertFalse(any(hilo.is_alive() for hilo in hilos))
+        self.assertEqual(errores, [])
+        self.assertEqual(len(resultados), 2)
+        self.assertEqual(resultados[0], resultados[1])
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.cierre_general, resultados[0])
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_confirmacion_individual_concurrente_exige_revision_actualizada(self):
+        self.crear_cobro_servicio(
+            912, self.mozo, self.turno, {"EFECTIVO": Decimal("10.00")},
+        )
+        revision = resumen_cierre_general(self.turno)["revision"]
+        inicio = Event()
+        terminado = Event()
+        resultados = []
+
+        def cerrar():
+            close_old_connections()
+            try:
+                inicio.set()
+                confirmar_cierre_general(
+                    turno_id=self.turno.pk, confirmado_por=self.barra_user, revision=revision,
+                )
+                resultados.append("cerrado")
+            except CierreRecaudacionConflict:
+                resultados.append("revision desactualizada")
+            finally:
+                close_old_connections()
+                terminado.set()
+
+        hilo = Thread(target=cerrar)
+        try:
+            with transaction.atomic():
+                Turno.objects.select_for_update().get(pk=self.turno.pk)
+                hilo.start()
+                self.assertTrue(inicio.wait(timeout=5))
+                self.assertFalse(terminado.wait(timeout=0.5))
+                self.confirmar(importes_declarados={
+                    **self.declarados, "EFECTIVO": Decimal("9.00"),
+                })
+        finally:
+            hilo.join(timeout=15)
+        self.assertFalse(hilo.is_alive())
+        self.assertEqual(resultados, ["revision desactualizada"])
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.Estado.ABIERTO)
+
+
+class CierreGeneralAPITests(CierreRecaudacionServicioFixtures, APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.force_authenticate(user=self.barra_user)
+        self.url = reverse("turno-cierre-general", kwargs={"pk": self.turno.pk})
+    def post(self, revision=None):
+        if revision is None:
+            revision = self.client.get(self.url).data["resumen"]["revision"]
+        return self.client.post(self.url, {"revision": revision}, format="json")
+
+    def test_consolida_mozos_y_diferencias_sin_duplicar_cobros(self):
+        self.turno.importe_inicial_caja = Decimal("500.00")
+        self.turno.save(update_fields=["importe_inicial_caja"])
+        self.crear_cobro_servicio(901, self.mozo, self.turno, {
+            "EFECTIVO": Decimal("70.00"),
+            "TRANSFERENCIA": Decimal("20.00"),
+            "TARJETA": Decimal("10.00"),
+        })
+        self.crear_cobro_servicio(908, self.otro_mozo, self.turno, {
+            "EFECTIVO": Decimal("5.00"), "TARJETA": Decimal("25.00"),
+        })
+        self.crear_cobro_servicio(909, self.mozo, self.turno_anterior, {
+            "EFECTIVO": Decimal("999.00"),
+        })
+        individual = self.confirmar(importes_declarados={
+            "EFECTIVO": Decimal("69.00"),
+            "TRANSFERENCIA": Decimal("20.00"),
+            "TARJETA": Decimal("10.00"),
+        })
+        otro = self.confirmar(
+            mozo=self.otro_mozo, clave_idempotencia=uuid4(), importes_declarados={
+                "EFECTIVO": Decimal("4.00"),
+                "TRANSFERENCIA": Decimal("0.00"),
+                "TARJETA": Decimal("26.00"),
+            },
+        )
+        individual_antes = list(individual.importes.values_list(
+            "medio", "importe_esperado", "importe_declarado", "diferencia"
+        ).order_by("medio"))
+        otro_antes = list(otro.importes.values_list(
+            "medio", "importe_esperado", "importe_declarado", "diferencia"
+        ).order_by("medio"))
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.Estado.ABIERTO)
+        esperados = {"EFECTIVO": "75.00", "TRANSFERENCIA": "20.00", "TARJETA": "35.00"}
+        declarados = {"EFECTIVO": "73.00", "TRANSFERENCIA": "20.00", "TARJETA": "36.00"}
+        resumen = self.client.get(self.url).data["resumen"]
+        self.assertEqual(resumen["esperados"], esperados)
+        self.assertEqual(resumen["declarados"], declarados)
+        self.assertEqual(self.client.post(reverse("turno-abrir"), {
+            "tipo_turno": "TURNO_1", "importe_inicial_caja": "0",
+            "clave_idempotencia": str(uuid4()),
+        }, format="json").status_code, 409)
+
+        respuesta = self.post(resumen["revision"])
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.data["cierre"]["esperados"], esperados)
+        self.assertEqual(respuesta.data["cierre"]["declarados"], declarados)
+        self.assertEqual(respuesta.data["cierre"]["diferencias"], {
+            "EFECTIVO": "-2.00", "TRANSFERENCIA": "0.00", "TARJETA": "1.00",
+        })
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.Estado.CERRADO)
+        self.assertEqual(self.turno.cerrado_por, self.barra_user)
+        self.assertEqual(self.turno.cierre_general, respuesta.data["cierre"])
+        self.assertEqual(individual_antes, list(individual.importes.values_list(
+            "medio", "importe_esperado", "importe_declarado", "diferencia"
+        ).order_by("medio")))
+        self.assertEqual(otro_antes, list(otro.importes.values_list(
+            "medio", "importe_esperado", "importe_declarado", "diferencia"
+        ).order_by("medio")))
+        self.assertEqual(self.post(resumen["revision"]).status_code, 200)
+        self.assertEqual(self.post("0" * 64).status_code, 409)
+        self.assertEqual(self.client.post(reverse("turno-abrir"), {
+            "tipo_turno": "TURNO_1", "importe_inicial_caja": "0",
+            "clave_idempotencia": str(uuid4()),
+        }, format="json").status_code, 201)
+
+    def test_bloquea_mozos_con_cobros_y_cuentas_sin_responsable(self):
+        self.crear_cobro_servicio(902, self.mozo, self.turno, {"EFECTIVO": Decimal("1.00")})
+        cuenta = Cuenta.objects.create(mesa=Mesa.objects.create(numero=903))
+        resumen = self.client.get(self.url).data["resumen"]
+        self.assertEqual(resumen["mozos_pendientes"][0]["id"], self.mozo.pk)
+        self.assertEqual(resumen["cuentas_pendientes"][0]["id"], cuenta.pk)
+        self.assertIsNone(resumen["cuentas_pendientes"][0]["mozo"])
+        self.assertEqual(self.post().status_code, 409)
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.Estado.ABIERTO)
+
+    def test_bloquea_cuenta_cerrada_sin_cobro(self):
+        Cuenta.objects.create(
+            mesa=Mesa.objects.create(numero=904), estado=Cuenta.Estado.CERRADA,
+        )
+        self.assertEqual(self.post().status_code, 409)
+
+    def test_bloquea_cuenta_abierta_aunque_tenga_cobro(self):
+        cobro = self.crear_cobro_servicio(
+            905, self.mozo, self.turno, {"EFECTIVO": Decimal("1.00")},
+        )
+        self.confirmar()
+        Cuenta.objects.filter(pk=cobro.cuenta_id).update(estado=Cuenta.Estado.ABIERTA)
+        resumen = self.client.get(self.url).data["resumen"]
+        self.assertEqual(resumen["cuentas_pendientes"][0]["id"], cobro.cuenta_id)
+        self.assertEqual(self.post().status_code, 409)
+
+    def test_un_mozo_confirmado_no_sustituye_al_otro_con_cobro_cero(self):
+        self.crear_cobro_servicio(
+            906, self.mozo, self.turno, {"EFECTIVO": Decimal("1.00")},
+        )
+        self.crear_cobro_servicio(907, self.otro_mozo, self.turno, {})
+        self.confirmar()
+        resumen = self.client.get(self.url).data["resumen"]
+        self.assertEqual(
+            [mozo["id"] for mozo in resumen["mozos_pendientes"]],
+            [self.otro_mozo.pk],
+        )
+        self.assertEqual(self.post().status_code, 409)
+
+    def test_sin_actividad_no_exige_cierre_individual(self):
+        self.assertEqual(self.post().status_code, 200)
+        self.assertFalse(CierreRecaudacionMozo.objects.filter(turno=self.turno).exists())
+
+    def test_rechaza_importes_manuales_y_recaudacion_desactualizada(self):
+        revision = self.client.get(self.url).data["resumen"]["revision"]
+        self.assertEqual(self.client.post(self.url, {
+            "revision": revision, "importes_declarados": {"EFECTIVO": "1"},
+        }, format="json").status_code, 400)
+        self.assertEqual(self.client.post(self.url, {}, format="json").status_code, 400)
+        self.crear_cobro_servicio(910, self.mozo, self.turno, {"EFECTIVO": Decimal("1.00")})
+        self.confirmar()
+        self.assertEqual(self.post(revision).status_code, 409)
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.Estado.ABIERTO)
+
+    def test_cierre_anterior_no_se_modifica_al_reintentar(self):
+        original = {
+            "esperados": {"EFECTIVO": "10.00"},
+            "declarados": {"EFECTIVO": "9.00"},
+            "diferencias": {"EFECTIVO": "-1.00"},
+        }
+        self.turno_anterior.cierre_general = original
+        self.turno_anterior.save(update_fields=["cierre_general"])
+        url = reverse("turno-cierre-general", kwargs={"pk": self.turno_anterior.pk})
+        response = self.client.post(url, {"revision": "0" * 64}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.turno_anterior.refresh_from_db()
+        self.assertEqual(self.turno_anterior.cierre_general, original)
+
+    def test_carga_de_barra_en_cuenta_de_mozo_no_se_suma_dos_veces(self):
+        mesa = Mesa.objects.create(numero=911)
+        cuenta = Cuenta.objects.create(mesa=mesa, mozo_responsable=self.mozo)
+        Pedido.objects.create(
+            mesa=mesa, cuenta=cuenta, mozo=self.mozo, creado_por=self.barra_user,
+        )
+        cobro = CobroCuenta.objects.create(
+            cuenta=cuenta, mozo=self.mozo, turno=self.turno,
+            total_cobrado=Decimal("10.00"), total_esperado=Decimal("10.00"),
+            clave_idempotencia=uuid4(),
+        )
+        ImportePagoCuenta.objects.create(cobro=cobro, medio="TARJETA", importe=Decimal("10.00"))
+        cuenta.cerrar()
+        self.confirmar(importes_declarados={**self.declarados, "TARJETA": Decimal("9.00")})
+        resumen = self.client.get(self.url).data["resumen"]
+        self.assertEqual(resumen["esperados"]["TARJETA"], "10.00")
+        self.assertEqual(resumen["declarados"]["TARJETA"], "9.00")
+        cierre = self.post(resumen["revision"]).data["cierre"]
+        self.assertEqual(cierre["declarados"]["TARJETA"], "9.00")
+        self.assertEqual(cierre["diferencias"]["TARJETA"], "-1.00")
+
+    def test_solo_barra_del_sector_puede_consultar_y_cerrar(self):
+        for usuario in [self.mozo, self.otro_mozo]:
+            with self.subTest(usuario=usuario.username):
+                self.client.force_authenticate(user=usuario)
+                self.assertEqual(self.client.get(self.url).status_code, 403)
+                self.assertEqual(self.post("0" * 64).status_code, 403)
+
+
+class CierreRecaudacionMozoAPITests(
+    CierreRecaudacionServicioFixtures,
+    APITestCase,
+):
+    def setUp(self):
+        super().setUp()
+        self.barra_sector_incorrecto = User.objects.create_user(
+            username="cierre_api_barra_incorrecto",
+            password="clave-de-prueba",
+            rol=User.Rol.BARRA,
+            sector=self.mozo.sector,
+        )
+        self.cocina = User.objects.create_user(
+            username="cierre_api_cocina",
+            password="clave-de-prueba",
+            rol=User.Rol.COCINA,
+            sector=self.mozo.sector,
+        )
+        self.administrador = User.objects.create_user(
+            username="cierre_api_admin",
+            password="clave-de-prueba",
+            rol=User.Rol.ADMINISTRADOR,
+        )
+        self.url = reverse("turno-recaudacion-mozo")
+        self.client.force_authenticate(user=self.barra_user)
+
+    def payload(self, **cambios):
+        datos = {
+            "mozo_id": self.mozo.pk,
+            "clave_idempotencia": str(uuid4()),
+            "importes_declarados": {
+                medio: "0.00" for medio in CobroCuenta.Medio.values
+            },
+        }
+        datos.update(cambios)
+        return datos
+
+    def test_consulta_individual_calcula_importes_solo_del_mozo_y_turno(self):
+        self.crear_cobro_servicio(
+            220,
+            self.mozo,
+            self.turno,
+            {"EFECTIVO": Decimal("70.00")},
+        )
+        self.crear_cobro_servicio(
+            221,
+            self.mozo,
+            self.turno,
+            {"TARJETA": Decimal("30.00")},
+        )
+        self.crear_cobro_servicio(
+            222,
+            self.otro_mozo,
+            self.turno,
+            {"EFECTIVO": Decimal("900.00")},
+        )
+        self.crear_cobro_servicio(
+            223,
+            self.mozo,
+            self.turno_anterior,
+            {"EFECTIVO": Decimal("800.00")},
+        )
+
+        response = self.client.get(self.url, {"mozo_id": self.mozo.pk})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["turno"]["id"], self.turno.pk)
+        self.assertEqual(response.data["mozo"]["mozo"]["id"], self.mozo.pk)
+        self.assertEqual(response.data["mozo"]["cantidad_cobros"], 2)
+        self.assertEqual(response.data["mozo"]["estado_cierre"], "PENDIENTE")
+        self.assertTrue(response.data["mozo"]["requiere_cierre"])
+        self.assertEqual(response.data["mozo"]["total_esperado"], "100.00")
+        importes = {
+            importe["medio"]: importe
+            for importe in response.data["mozo"]["importes"]
+        }
+        self.assertEqual(importes["EFECTIVO"]["importe_esperado"], "70.00")
+        self.assertEqual(importes["TRANSFERENCIA"]["importe_esperado"], "0.00")
+        self.assertEqual(importes["TARJETA"]["importe_esperado"], "30.00")
+        self.assertIsNone(importes["EFECTIVO"]["importe_declarado"])
+
+    def test_listado_incluye_mozos_con_recaudacion_o_cuentas_pendientes(self):
+        self.crear_cobro_servicio(
+            224,
+            self.mozo,
+            self.turno,
+            {"EFECTIVO": Decimal("25.00")},
+        )
+        Cuenta.objects.create(
+            mesa=Mesa.objects.create(numero=225),
+            mozo_responsable=self.otro_mozo,
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        mozos = {
+            item["mozo"]["id"]: item
+            for item in response.data["mozos"]
+        }
+        self.assertEqual(set(mozos), {self.mozo.pk, self.otro_mozo.pk})
+        self.assertEqual(mozos[self.otro_mozo.pk]["estado_cierre"], "BLOQUEADO")
+        self.assertTrue(mozos[self.otro_mozo.pk]["tiene_cuentas_pendientes"])
+
+    def test_confirmacion_devuelve_totales_y_diferencias_calculados(self):
+        self.crear_cobro_servicio(
+            226,
+            self.mozo,
+            self.turno,
+            {
+                "EFECTIVO": Decimal("80.00"),
+                "TARJETA": Decimal("20.00"),
+            },
+        )
+        response = self.client.post(
+            self.url,
+            self.payload(
+                importes_declarados={
+                    "EFECTIVO": "70.00",
+                    "TRANSFERENCIA": "10.00",
+                    "TARJETA": "30.00",
+                }
+            ),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        cierre = response.data["mozo"]
+        self.assertEqual(cierre["estado_cierre"], "CONFIRMADO")
+        self.assertFalse(cierre["requiere_cierre"])
+        self.assertEqual(cierre["total_esperado"], "100.00")
+        self.assertEqual(cierre["total_declarado"], "110.00")
+        self.assertEqual(cierre["total_diferencia"], "10.00")
+        importes = {item["medio"]: item for item in cierre["importes"]}
+        self.assertEqual(importes["EFECTIVO"]["diferencia"], "-10.00")
+        self.assertEqual(importes["TRANSFERENCIA"]["diferencia"], "10.00")
+        self.assertEqual(importes["TARJETA"]["diferencia"], "10.00")
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 1)
+
+    def test_mozos_sin_actividad_no_requieren_cierre_y_pueden_confirmar_ceros(self):
+        consulta = self.client.get(self.url, {"mozo_id": self.mozo.pk})
+
+        self.assertEqual(consulta.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            consulta.data["mozo"]["estado_cierre"],
+            "NO_REQUIERE_CIERRE",
+        )
+        self.assertFalse(consulta.data["mozo"]["requiere_cierre"])
+        confirmacion = self.client.post(
+            self.url,
+            self.payload(),
+            format="json",
+        )
+        self.assertEqual(confirmacion.status_code, status.HTTP_200_OK)
+        self.assertEqual(confirmacion.data["mozo"]["cantidad_cobros"], 0)
+        self.assertEqual(confirmacion.data["mozo"]["total_esperado"], "0.00")
+        self.assertEqual(confirmacion.data["mozo"]["total_declarado"], "0.00")
+
+    def test_consulta_historica_devuelve_cierre_confirmado_sin_modificarlo(self):
+        cierre = self.confirmar(
+            importes_declarados={
+                "EFECTIVO": Decimal("12.00"),
+                "TRANSFERENCIA": Decimal("0.00"),
+                "TARJETA": Decimal("0.00"),
+            }
+        )
+        self.turno.estado = Turno.Estado.CERRADO
+        self.turno.fecha_cierre = timezone.now()
+        self.turno.cerrado_por = self.barra_user
+        self.turno.save(update_fields=["estado", "fecha_cierre", "cerrado_por"])
+        self.crear_turno(Turno.Tipo.TURNO_1)
+
+        response = self.client.get(
+            self.url,
+            {"mozo_id": self.mozo.pk, "turno_id": self.turno.pk},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["turno"]["id"], self.turno.pk)
+        self.assertEqual(response.data["turno"]["estado"], "CERRADO")
+        self.assertEqual(response.data["mozo"]["cierre_id"], cierre.pk)
+        self.assertEqual(response.data["mozo"]["total_declarado"], "12.00")
+        cierre.refresh_from_db()
+        self.assertEqual(cierre.total_declarado, Decimal("12.00"))
+
+    def test_cuentas_pendientes_impiden_confirmacion_y_se_exponen_en_consulta(self):
+        Cuenta.objects.create(
+            mesa=Mesa.objects.create(numero=227),
+            mozo_responsable=self.mozo,
+        )
+
+        consulta = self.client.get(self.url, {"mozo_id": self.mozo.pk})
+        response = self.client.post(
+            self.url,
+            self.payload(),
+            format="json",
+        )
+
+        self.assertEqual(consulta.status_code, status.HTTP_200_OK)
+        self.assertTrue(consulta.data["mozo"]["tiene_cuentas_pendientes"])
+        self.assertEqual(consulta.data["mozo"]["cuentas_pendientes"], 1)
+        self.assertEqual(consulta.data["mozo"]["estado_cierre"], "BLOQUEADO")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+
+    def test_sin_turno_abierto_no_consulta_ni_confirma(self):
+        self.turno.estado = Turno.Estado.CERRADO
+        self.turno.fecha_cierre = timezone.now()
+        self.turno.cerrado_por = self.barra_user
+        self.turno.save(update_fields=["estado", "fecha_cierre", "cerrado_por"])
+
+        consulta = self.client.get(self.url, {"mozo_id": self.mozo.pk})
+        confirmacion = self.client.post(
+            self.url,
+            self.payload(),
+            format="json",
+        )
+
+        self.assertEqual(consulta.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(confirmacion.status_code, status.HTTP_409_CONFLICT)
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+
+    def test_reintento_idempotente_devuelve_el_cierre_original(self):
+        datos = self.payload()
+
+        primera = self.client.post(self.url, datos, format="json")
+        segunda = self.client.post(self.url, datos, format="json")
+
+        self.assertEqual(primera.status_code, status.HTTP_200_OK)
+        self.assertEqual(segunda.status_code, status.HTTP_200_OK)
+        self.assertEqual(segunda.data, primera.data)
+        self.assertEqual(CierreRecaudacionMozo.objects.count(), 1)
+        self.assertEqual(
+            ImporteCierreRecaudacionMozo.objects.filter(
+                cierre__clave_idempotencia=datos["clave_idempotencia"]
+            ).count(),
+            3,
+        )
+
+    def test_datos_invalidos_devuelven_400(self):
+        casos = [
+            {
+                "importes_declarados": {
+                    "EFECTIVO": "1.00",
+                    "TRANSFERENCIA": "0.00",
+                    "TARJETA": "0.00",
+                    "OTRO": "0.00",
+                }
+            },
+            {
+                "importes_declarados": {
+                    "EFECTIVO": "-0.01",
+                    "TRANSFERENCIA": "0.00",
+                    "TARJETA": "0.00",
+                }
+            },
+            {
+                "importes_declarados": {
+                    "EFECTIVO": "0.001",
+                    "TRANSFERENCIA": "0.00",
+                    "TARJETA": "0.00",
+                }
+            },
+            {"clave_idempotencia": "invalida"},
+            {"importes_declarados": {"EFECTIVO": None}},
+            {"importes_declarados": {"EFECTIVO": "abc"}},
+            {"importes_declarados": None},
+            {"mozo_id": self.barra_user.pk},
+            {"total_esperado": "10.00"},
+        ]
+        for cambios in casos:
+            with self.subTest(cambios=cambios):
+                response = self.client.post(
+                    self.url,
+                    self.payload(**cambios),
+                    format="json",
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+
+    def test_medios_omitidos_o_vacios_se_guardan_en_cero_e_idempotencia(self):
+        self.crear_cobro_servicio(
+            228, self.mozo, self.turno,
+            {"EFECTIVO": Decimal("12.00"), "TARJETA": Decimal("3.00")},
+        )
+        datos = self.payload(importes_declarados={"EFECTIVO": "10.00", "TARJETA": ""})
+        respuesta = self.client.post(self.url, datos, format="json")
+        self.assertEqual(respuesta.status_code, 200)
+        importes = {item.medio: item for item in ImporteCierreRecaudacionMozo.objects.filter(
+            cierre__clave_idempotencia=datos["clave_idempotencia"]
+        )}
+        self.assertEqual(set(importes), set(CobroCuenta.Medio.values))
+        self.assertEqual(importes["EFECTIVO"].importe_declarado, Decimal("10.00"))
+        self.assertEqual(importes["EFECTIVO"].diferencia, Decimal("-2.00"))
+        self.assertEqual(importes["TRANSFERENCIA"].importe_declarado, Decimal("0.00"))
+        self.assertEqual(importes["TARJETA"].importe_declarado, Decimal("0.00"))
+        self.assertEqual(importes["TARJETA"].diferencia, Decimal("-3.00"))
+        repetida = self.client.post(self.url, {
+            **datos, "importes_declarados": {
+                "EFECTIVO": "10.00", "TRANSFERENCIA": "0", "TARJETA": "0",
+            },
+        }, format="json")
+        self.assertEqual(repetida.status_code, 200)
+        self.assertEqual(repetida.data["mozo"]["cierre_id"], respuesta.data["mozo"]["cierre_id"])
+        distinta = self.client.post(self.url, {
+            **datos, "importes_declarados": {"EFECTIVO": "11.00"},
+        }, format="json")
+        self.assertEqual(distinta.status_code, 409)
+        importes["EFECTIVO"].refresh_from_db()
+        self.assertEqual(importes["EFECTIVO"].importe_declarado, Decimal("10.00"))
+
+    def test_cierre_con_medios_individuales_combinados_o_omitidos(self):
+        casos = [
+            {"EFECTIVO": "5.00"}, {"TRANSFERENCIA": "5.00"}, {"TARJETA": "5.00"},
+            {"EFECTIVO": "2.00", "TRANSFERENCIA": "3.00"}, {},
+        ]
+        for indice, importes in enumerate(casos):
+            with self.subTest(importes=importes):
+                mozo = User.objects.create_user(
+                    username=f"cierre_ceros_{indice}", password="x",
+                    rol=User.Rol.MOZO, sector=self.mozo.sector,
+                )
+                self.crear_cobro_servicio(230 + indice, mozo, self.turno, {
+                    "EFECTIVO": Decimal("10.00"),
+                })
+                datos = self.payload(mozo_id=mozo.pk, importes_declarados=importes)
+                if indice == len(casos) - 1:
+                    datos.pop("importes_declarados")
+                respuesta = self.client.post(self.url, datos, format="json")
+                self.assertEqual(respuesta.status_code, 200)
+                filas = ImporteCierreRecaudacionMozo.objects.filter(
+                    cierre__clave_idempotencia=datos["clave_idempotencia"]
+                )
+                self.assertEqual(filas.count(), 3)
+                self.assertEqual(
+                    {fila.medio: fila.importe_declarado for fila in filas},
+                    {medio: Decimal(importes.get(medio, "0")) for medio in CobroCuenta.Medio.values},
+                )
+                self.assertEqual(
+                    Decimal(respuesta.data["mozo"]["total_diferencia"]),
+                    sum((Decimal(valor) for valor in importes.values()), Decimal("0")) - Decimal("10"),
+                )
+
+    def test_solo_barra_del_sector_barra_puede_consultar_y_confirmar(self):
+        for usuario in [
+            self.mozo,
+            self.cocina,
+            self.administrador,
+            self.barra_sector_incorrecto,
+        ]:
+            with self.subTest(usuario=usuario.username):
+                self.client.force_authenticate(user=usuario)
+                consulta = self.client.get(self.url, {"mozo_id": self.mozo.pk})
+                confirmacion = self.client.post(
+                    self.url,
+                    self.payload(),
+                    format="json",
+                )
+                self.assertEqual(consulta.status_code, status.HTTP_403_FORBIDDEN)
+                self.assertEqual(
+                    confirmacion.status_code,
+                    status.HTTP_403_FORBIDDEN,
+                )
+        self.client.force_authenticate(user=None)
+        consulta = self.client.get(self.url, {"mozo_id": self.mozo.pk})
+        confirmacion = self.client.post(
+            self.url,
+            self.payload(),
+            format="json",
+        )
+        self.assertIn(
+            consulta.status_code,
+            {status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN},
+        )
+        self.assertIn(
+            confirmacion.status_code,
+            {status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN},
+        )
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())
+
+    def test_post_con_sesion_requiere_csrf(self):
+        client = APIClient(enforce_csrf_checks=True)
+        self.assertTrue(
+            client.login(
+                username=self.barra_user.username,
+                password="clave-de-prueba",
+            )
+        )
+
+        response = client.post(self.url, self.payload(), format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(CierreRecaudacionMozo.objects.exists())

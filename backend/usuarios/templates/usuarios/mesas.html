@@ -27,7 +27,12 @@
                 <p class="eyebrow">TURNO</p>
                 <h2 id="shift-title">Turno general</h2>
             </div>
-            <span id="shift-status" class="shift-badge" role="status">Cargando turno…</span>
+            <div class="shift-actions">
+                <span id="shift-status" class="shift-badge" role="status">Cargando turno…</span>
+                <a class="button button-secondary" href="#bar-revenue-close">
+                    Cierre de recaudación
+                </a>
+            </div>
         </div>
         <p id="shift-message" class="message" role="status" aria-live="polite" hidden></p>
         <form id="shift-open-form" class="shift-form" novalidate hidden>
@@ -49,9 +54,8 @@
                     autocomplete="off"
                     placeholder="0,00"
                     aria-describedby="shift-amount-help"
-                    required
                 >
-                <small id="shift-amount-help">Ingresá 0 si la caja comienza vacía.</small>
+                <small id="shift-amount-help">Opcional. Si queda vacío, se registra $0.</small>
             </div>
             <button id="shift-open-button" class="button button-primary" type="submit">
                 Abrir turno
@@ -64,6 +68,164 @@
             <div><dt>Abierto por</dt><dd id="shift-current-opened-by"></dd></div>
             <div><dt>Caja inicial</dt><dd id="shift-current-amount"></dd></div>
         </dl>
+        <section id="shift-close" class="bar-revenue-detail" aria-labelledby="shift-close-title" hidden>
+            <h3 id="shift-close-title">Cierre general del turno</h3>
+            <p id="shift-close-pending" class="message" role="status" aria-live="polite"></p>
+            <dl class="bar-revenue-totals">
+                <div><dt>Total EFECTIVO</dt><dd id="shift-total-EFECTIVO">—</dd></div>
+                <div><dt>Total TRANSFERENCIA</dt><dd id="shift-total-TRANSFERENCIA">—</dd></div>
+                <div><dt>Total TARJETA</dt><dd id="shift-total-TARJETA">—</dd></div>
+                <div><dt>TOTAL GENERAL</dt><dd id="shift-total-general">—</dd></div>
+            </dl>
+            <button id="shift-close-submit" class="button button-primary" type="button" disabled>
+                Confirmar cierre general
+            </button>
+        </section>
+    </section>
+    {% endif %}
+    {% if puede_gestionar_turno %}
+    <section
+        id="bar-revenue-close"
+        class="bar-revenue-close shift-panel"
+        aria-labelledby="bar-revenue-title"
+        hidden
+    >
+        <div class="bar-retirements-heading">
+            <div>
+                <p class="eyebrow">ARQUEO POR MOZO</p>
+                <h2 id="bar-revenue-title">Cierre de recaudación</h2>
+                <p class="intro">
+                    Revisá los importes esperados e ingresá el efectivo, las transferencias y las tarjetas.
+                </p>
+            </div>
+            <div class="shift-actions">
+                <span id="bar-revenue-shift-status" class="shift-badge" role="status">
+                    Cargando turno…
+                </span>
+                <button id="bar-revenue-refresh" class="button button-quiet" type="button">
+                    Actualizar
+                </button>
+            </div>
+        </div>
+        <dl id="bar-revenue-shift-details" class="shift-details" hidden>
+            <div><dt>Turno general</dt><dd id="bar-revenue-shift-type"></dd></div>
+            <div><dt>Estado</dt><dd id="bar-revenue-shift-state"></dd></div>
+            <div><dt>Apertura</dt><dd id="bar-revenue-shift-opened-at"></dd></div>
+        </dl>
+        <p id="bar-revenue-message" class="message" role="status" aria-live="polite" hidden></p>
+        <label class="bar-revenue-select-label" for="bar-revenue-waiter">
+            Mozo del turno
+        </label>
+        <select id="bar-revenue-waiter" disabled>
+            <option value="">Cargando mozos…</option>
+        </select>
+        <p id="bar-revenue-empty" class="intro" hidden></p>
+        <section id="bar-revenue-detail" class="bar-revenue-detail" aria-live="polite" hidden>
+            <div class="bar-revenue-person-heading">
+                <div>
+                    <h3 id="bar-revenue-waiter-name"></h3>
+                    <p id="bar-revenue-waiter-context" class="intro"></p>
+                </div>
+                <span id="bar-revenue-close-status" class="shift-badge" role="status"></span>
+            </div>
+            <p id="bar-revenue-pending-warning" class="message message-error" hidden></p>
+            <p id="bar-revenue-state" class="message" hidden></p>
+            <div class="bar-revenue-methods">
+                <fieldset class="bar-revenue-method">
+                    <legend>EFECTIVO</legend>
+                    <div class="bar-revenue-method-values">
+                        <div>
+                            <span>Esperado</span>
+                            <strong id="bar-revenue-expected-EFECTIVO">—</strong>
+                        </div>
+                        <label for="bar-revenue-declared-EFECTIVO">Declarado</label>
+                        <input
+                            id="bar-revenue-declared-EFECTIVO"
+                            name="EFECTIVO"
+                            type="text"
+                            inputmode="decimal"
+                            autocomplete="off"
+                            placeholder="0,00"
+                            maxlength="13"
+                            disabled
+                        >
+                        <div>
+                            <span>Diferencia</span>
+                            <strong id="bar-revenue-difference-EFECTIVO" aria-live="polite">—</strong>
+                        </div>
+                    </div>
+                </fieldset>
+                <fieldset class="bar-revenue-method">
+                    <legend>TRANSFERENCIA</legend>
+                    <div class="bar-revenue-method-values">
+                        <div>
+                            <span>Esperado</span>
+                            <strong id="bar-revenue-expected-TRANSFERENCIA">—</strong>
+                        </div>
+                        <label for="bar-revenue-declared-TRANSFERENCIA">Declarado</label>
+                        <input
+                            id="bar-revenue-declared-TRANSFERENCIA"
+                            name="TRANSFERENCIA"
+                            type="text"
+                            inputmode="decimal"
+                            autocomplete="off"
+                            placeholder="0,00"
+                            maxlength="13"
+                            disabled
+                        >
+                        <div>
+                            <span>Diferencia</span>
+                            <strong id="bar-revenue-difference-TRANSFERENCIA" aria-live="polite">—</strong>
+                        </div>
+                    </div>
+                </fieldset>
+                <fieldset class="bar-revenue-method">
+                    <legend>TARJETA</legend>
+                    <div class="bar-revenue-method-values">
+                        <div>
+                            <span>Esperado</span>
+                            <strong id="bar-revenue-expected-TARJETA">—</strong>
+                        </div>
+                        <label for="bar-revenue-declared-TARJETA">Declarado</label>
+                        <input
+                            id="bar-revenue-declared-TARJETA"
+                            name="TARJETA"
+                            type="text"
+                            inputmode="decimal"
+                            autocomplete="off"
+                            placeholder="0,00"
+                            maxlength="13"
+                            disabled
+                        >
+                        <div>
+                            <span>Diferencia</span>
+                            <strong id="bar-revenue-difference-TARJETA" aria-live="polite">—</strong>
+                        </div>
+                    </div>
+                </fieldset>
+            </div>
+            <dl class="bar-revenue-totals">
+                <div><dt>Total esperado</dt><dd id="bar-revenue-total-expected">—</dd></div>
+                <div><dt>Total declarado</dt><dd id="bar-revenue-total-declared">—</dd></div>
+                <div><dt>Diferencia total</dt><dd id="bar-revenue-total-difference">—</dd></div>
+            </dl>
+            <dl id="bar-revenue-confirmation-details" class="shift-details" hidden>
+                <div><dt>Confirmado</dt><dd id="bar-revenue-confirmed-at"></dd></div>
+            </dl>
+            <div class="bar-revenue-actions">
+                <button
+                    id="bar-revenue-check-status"
+                    class="button button-secondary"
+                    type="button"
+                    hidden
+                >
+                    Verificar estado
+                </button>
+                <button id="bar-revenue-submit" class="button button-primary" type="button" disabled>
+                    Confirmar cierre individual
+                </button>
+            </div>
+        </section>
     </section>
     {% endif %}
     <section

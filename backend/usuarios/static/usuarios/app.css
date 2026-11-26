@@ -504,6 +504,16 @@ h2 {
     background: var(--error-bg);
 }
 
+.message.message-success {
+    border-color: var(--primary);
+    background: var(--accent);
+}
+
+.message.message-warning {
+    border-color: var(--warning-border);
+    background: var(--warning-bg);
+}
+
 .message[hidden] {
     display: none;
 }
@@ -568,6 +578,112 @@ h2 {
     background: var(--warning-bg);
     font-size: 0.78rem;
     font-weight: 800;
+}
+
+.history-panel,
+.history-section {
+    display: grid;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+}
+
+.history-panel {
+    margin-bottom: 28px;
+}
+
+.history-section,
+.history-detail {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    padding: 20px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: var(--surface);
+}
+
+.history-detail[hidden] {
+    display: none;
+}
+
+.history-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 12px;
+}
+
+.history-filters label {
+    display: grid;
+    gap: 5px;
+    flex: 1 1 140px;
+    font-weight: 700;
+}
+
+.history-filters input,
+.history-filters select {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font: inherit;
+}
+
+.history-list {
+    display: grid;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+}
+
+.history-list button {
+    text-align: left;
+    overflow-wrap: anywhere;
+}
+
+.history-detail summary {
+    cursor: pointer;
+    color: var(--primary-dark);
+    font-weight: 700;
+}
+
+.history-detail-content {
+    margin-top: 16px;
+}
+
+.history-pagination {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.history-detail > * {
+    margin-bottom: 12px;
+}
+
+.history-table-wrap {
+    overflow-x: auto;
+}
+
+.history-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.history-table th,
+.history-table td {
+    padding: 8px;
+    border-bottom: 1px solid var(--line);
+    text-align: right;
+    white-space: nowrap;
+}
+
+.history-table th:first-child,
+.history-table td:first-child {
+    text-align: left;
 }
 
 .account-overlay,
@@ -1027,6 +1143,14 @@ h2 {
     background: var(--surface);
 }
 
+.shift-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+}
+
 .shift-panel .bar-retirements-heading .eyebrow {
     margin-top: 0;
 }
@@ -1111,6 +1235,178 @@ h2 {
     overflow-wrap: anywhere;
 }
 
+#bar-revenue-close[hidden],
+#bar-revenue-detail[hidden],
+#bar-revenue-empty[hidden],
+#bar-revenue-confirmation-details[hidden],
+#bar-revenue-check-status[hidden] {
+    display: none;
+}
+
+.bar-revenue-select-label {
+    margin-bottom: -8px;
+    font-weight: 700;
+}
+
+#bar-revenue-waiter {
+    width: 100%;
+    min-height: 46px;
+    padding: 10px 12px;
+    border: 1px solid #b9c9c0;
+    border-radius: 9px;
+    background: white;
+    color: var(--ink);
+    font: inherit;
+}
+
+#bar-revenue-waiter:disabled {
+    cursor: wait;
+    opacity: 0.7;
+}
+
+.bar-revenue-detail {
+    display: grid;
+    min-width: 0;
+    gap: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+}
+
+.bar-revenue-person-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.bar-revenue-person-heading h3,
+.bar-revenue-person-heading p {
+    margin: 0;
+}
+
+.bar-revenue-person-heading h3 {
+    font-size: 1.15rem;
+}
+
+.bar-revenue-person-heading .intro {
+    margin-top: 5px;
+}
+
+.bar-revenue-methods {
+    display: grid;
+    min-width: 0;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.bar-revenue-method {
+    min-width: 0;
+    margin: 0;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: #fbfdfb;
+}
+
+.bar-revenue-method legend {
+    padding: 0 5px;
+    color: var(--primary-dark);
+    font-size: 0.83rem;
+    font-weight: 800;
+}
+
+.bar-revenue-method-values {
+    display: grid;
+    min-width: 0;
+    gap: 8px;
+}
+
+.bar-revenue-method-values > div {
+    display: flex;
+    min-width: 0;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.bar-revenue-method-values span,
+.bar-revenue-totals dt {
+    color: var(--muted);
+    font-size: 0.82rem;
+}
+
+.bar-revenue-method-values strong,
+.bar-revenue-totals dd {
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+    text-align: right;
+}
+
+.bar-revenue-method-values label {
+    margin-top: 3px;
+    font-size: 0.82rem;
+    font-weight: 700;
+}
+
+.bar-revenue-method-values input {
+    width: 100%;
+    min-height: 46px;
+    padding: 10px 12px;
+    border: 1px solid #b9c9c0;
+    border-radius: 9px;
+    background: white;
+    color: var(--ink);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.bar-revenue-method-values input:disabled {
+    background: var(--canvas);
+    color: var(--muted);
+}
+
+.bar-revenue-method-values input::placeholder {
+    color: var(--muted);
+    opacity: 1;
+}
+
+.bar-revenue-difference-positive {
+    color: var(--primary);
+}
+
+.bar-revenue-difference-negative {
+    color: var(--error-border);
+}
+
+.bar-revenue-totals {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin: 0;
+    padding: 14px;
+    border-radius: 12px;
+    background: var(--accent);
+}
+
+.bar-revenue-totals dt {
+    font-weight: 700;
+}
+
+.bar-revenue-totals dd {
+    margin: 4px 0 0;
+    font-size: 1.08rem;
+    font-weight: 800;
+}
+
+.bar-revenue-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 10px;
+}
+
 @media (max-width: 700px) {
     .shift-form {
         grid-template-columns: 1fr;
@@ -1119,6 +1415,33 @@ h2 {
     .shift-form .button {
         width: 100%;
         margin-top: 0;
+    }
+
+    .bar-revenue-methods {
+        grid-template-columns: 1fr;
+    }
+
+    .bar-revenue-totals {
+        grid-template-columns: 1fr;
+    }
+
+    .bar-revenue-actions {
+        display: grid;
+        grid-template-columns: 1fr;
+    }
+
+    .bar-revenue-actions .button {
+        width: 100%;
+    }
+
+    .shift-actions {
+        width: 100%;
+        justify-content: stretch;
+    }
+
+    .shift-actions > * {
+        flex: 1 1 160px;
+        text-align: center;
     }
 }
 

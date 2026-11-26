@@ -21,10 +21,13 @@ from .models import (
     Turno,
 )
 from .services import (
+    CierreRecaudacionConflict,
     cantidad_vigente,
     cantidades_cancelacion,
     resumen_detalle_consumo,
     total_vigente_cuenta,
+    turno_abierto_bloqueado,
+    validar_mozo_sin_cierre,
 )
 
 
@@ -76,6 +79,11 @@ def crear_pedido_para_cuenta(cuenta, mesa, detalles_data, usuario):
                         )
                     }
                 )
+            turno = turno_abierto_bloqueado()
+            try:
+                validar_mozo_sin_cierre(turno, usuario.pk)
+            except CierreRecaudacionConflict as exc:
+                raise serializers.ValidationError({"cuenta": exc.messages}) from exc
             cuenta.mozo_responsable = usuario
             cuenta.save(update_fields=["mozo_responsable"])
         elif cuenta.mozo_responsable_id != usuario.pk:
@@ -658,12 +666,20 @@ class CobroCuentaSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class ImporteOpcionalCeroSerializerField(serializers.DecimalField):
+    def to_internal_value(self, data):
+        if isinstance(data, str) and not data.strip():
+            return Decimal("0.00")
+        return super().to_internal_value(data)
+
+
 class TurnoAperturaSerializer(serializers.Serializer):
     tipo_turno = serializers.ChoiceField(choices=Turno.Tipo.choices)
-    importe_inicial_caja = serializers.DecimalField(
+    importe_inicial_caja = ImporteOpcionalCeroSerializerField(
         max_digits=12,
         decimal_places=2,
         min_value=Decimal("0.00"),
+        default=Decimal("0.00"),
     )
     clave_idempotencia = serializers.UUIDField()
 
@@ -715,6 +731,124 @@ class TurnoSerializer(TurnoMozoSerializer):
     def get_abierto_por_nombre(self, turno):
         usuario = turno.abierto_por
         return usuario.get_full_name().strip() or usuario.username
+
+
+class CierreRecaudacionMozoConsultaSerializer(serializers.Serializer):
+    mozo_id = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.filter(rol=User.Rol.MOZO),
+        required=False,
+    )
+    turno_id = serializers.PrimaryKeyRelatedField(
+        queryset=Turno.objects.all(),
+        required=False,
+    )
+
+    def validate(self, attrs):
+        extras = set(self.initial_data) - set(self.fields)
+        if extras:
+            raise serializers.ValidationError(
+                {
+                    campo: "Este campo no puede ser enviado por el cliente."
+                    for campo in sorted(extras)
+                }
+            )
+        if "turno_id" in attrs and "mozo_id" not in attrs:
+            raise serializers.ValidationError(
+                {"mozo_id": "Es obligatorio al consultar un turno histórico."}
+            )
+        return attrs
+
+
+class CierreRecaudacionMozoImporteSerializer(serializers.Serializer):
+    medio = serializers.ChoiceField(choices=CobroCuenta.Medio.choices)
+    importe_esperado = serializers.DecimalField(max_digits=12, decimal_places=2)
+    importe_declarado = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        allow_null=True,
+    )
+    diferencia = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        allow_null=True,
+    )
+
+
+class CierreRecaudacionMozoIdentidadSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    nombre = serializers.CharField()
+
+
+class CierreRecaudacionMozoResumenSerializer(serializers.Serializer):
+    mozo = CierreRecaudacionMozoIdentidadSerializer()
+    cantidad_cobros = serializers.IntegerField()
+    estado_cierre = serializers.CharField()
+    requiere_cierre = serializers.BooleanField()
+    cuentas_pendientes = serializers.IntegerField()
+    tiene_cuentas_pendientes = serializers.BooleanField()
+    cierre_id = serializers.IntegerField(allow_null=True)
+    fecha_confirmacion = serializers.DateTimeField(allow_null=True)
+    importes = CierreRecaudacionMozoImporteSerializer(many=True)
+    total_esperado = serializers.DecimalField(max_digits=12, decimal_places=2)
+    total_declarado = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        allow_null=True,
+    )
+    total_diferencia = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        allow_null=True,
+    )
+
+
+class ConfirmarCierreRecaudacionMozoSerializer(serializers.Serializer):
+    mozo_id = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.filter(rol=User.Rol.MOZO),
+    )
+    clave_idempotencia = serializers.UUIDField()
+    importes_declarados = serializers.DictField(
+        child=ImporteOpcionalCeroSerializerField(
+            max_digits=12,
+            decimal_places=2,
+            min_value=Decimal("0.00"),
+        ),
+        default=dict,
+    )
+
+    def validate_importes_declarados(self, value):
+        if set(value) - set(CobroCuenta.Medio.values):
+            raise serializers.ValidationError(
+                "Los medios admitidos son EFECTIVO, TRANSFERENCIA y TARJETA."
+            )
+        return {medio: value.get(medio, Decimal("0.00")) for medio in CobroCuenta.Medio.values}
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if "importes_declarados" not in self.initial_data:
+            attrs["importes_declarados"] = self.validate_importes_declarados({})
+        extras = set(self.initial_data) - set(self.fields)
+        if extras:
+            raise serializers.ValidationError(
+                {
+                    campo: "Este campo no puede ser enviado por el cliente."
+                    for campo in sorted(extras)
+                }
+            )
+        return attrs
+
+
+class ConfirmarCierreGeneralSerializer(serializers.Serializer):
+    revision = serializers.RegexField(r"^[0-9a-f]{64}$")
+
+    def validate(self, attrs):
+        extras = set(self.initial_data) - set(self.fields)
+        if extras:
+            raise serializers.ValidationError({
+                campo: "Este campo no puede ser enviado por el cliente."
+                for campo in sorted(extras)
+            })
+        return attrs
 
 
 class MesaSerializer(serializers.ModelSerializer):

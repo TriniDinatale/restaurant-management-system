@@ -133,6 +133,7 @@ class Turno(models.Model):
         related_name="turnos_cerrados",
     )
     clave_idempotencia = models.UUIDField(unique=True, editable=False)
+    cierre_general = models.JSONField(null=True, blank=True, editable=False)
 
     class Meta:
         ordering = ["-fecha_apertura", "-pk"]
@@ -244,6 +245,134 @@ class ImportePagoCuenta(models.Model):
                 name="importe_pago_cuenta_positivo",
             ),
         ]
+
+
+class CierreRecaudacionMozo(models.Model):
+    """Cierre individual y definitivo de la recaudación de un mozo en un turno.
+
+    La creación del registro es la confirmación; no hay estados, edición ni
+    anulación. Convención: diferencia = declarado - esperado (negativa =
+    faltante, positiva = sobrante).
+
+    Garantías en PostgreSQL (migración 0016, solo para estas dos tablas):
+    - UPDATE, DELETE y TRUNCATE sobre cabecera e importes son rechazados;
+    - al COMMIT, cada cabecera debe tener exactamente tres importes (EFECTIVO,
+      TRANSFERENCIA y TARJETA, uno por medio, incluso en cero) cuyas sumas
+      coincidan con los totales; por eso un cierre confirmado no admite un
+      cuarto importe. Cabecera e importes se insertan en una sola transacción.
+    Límites: un superusuario o el propietario de las tablas puede deshabilitar
+    los triggers o eliminar las tablas; no hay inmutabilidad absoluta.
+    PROTECT solo cubre el borrado de los padres.
+
+    Reglas que NO expresa la base de datos y debe garantizar el servicio
+    transaccional de confirmación:
+    - el mozo tiene rol MOZO y confirmado_por es BARRA;
+    - el mozo no tiene cuentas abiertas ni cuentas sin cobro, y el turno está abierto;
+    - los importes esperados provienen de los cobros del turno.
+    Los cobros de cuentas (CobroCuenta) no se ven afectados: admiten uno a tres
+    medios, y los no usados equivalen a cero.
+
+    Reglas del futuro cierre general del turno: se bloquea si existe cualquier
+    Cuenta ABIERTA (con o sin responsable); no se trasladan cuentas entre
+    turnos y el siguiente turno solo se abre tras finalizar el anterior.
+    """
+
+    turno = models.ForeignKey(
+        Turno,
+        on_delete=models.PROTECT,
+        related_name="cierres_recaudacion",
+    )
+    mozo = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="cierres_recaudacion",
+    )
+    confirmado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="cierres_recaudacion_confirmados",
+    )
+    fecha_confirmacion = models.DateTimeField(default=timezone.now)
+    clave_idempotencia = models.UUIDField(unique=True, editable=False)
+    observaciones = models.TextField(blank=True, default="")
+    cantidad_cobros = models.PositiveIntegerField()
+    total_esperado = models.DecimalField(max_digits=12, decimal_places=2)
+    total_declarado = models.DecimalField(max_digits=12, decimal_places=2)
+    total_diferencia = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        ordering = ["turno_id", "mozo_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["turno", "mozo"],
+                name="unique_cierre_recaudacion_por_turno_mozo",
+            ),
+            models.CheckConstraint(
+                condition=Q(cantidad_cobros__gte=0),
+                name="cierre_recaudacion_cantidad_cobros_no_negativa",
+            ),
+            models.CheckConstraint(
+                condition=Q(total_esperado__gte=0),
+                name="cierre_recaudacion_esperado_no_negativo",
+            ),
+            models.CheckConstraint(
+                condition=Q(total_declarado__gte=0),
+                name="cierre_recaudacion_declarado_no_negativo",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    total_diferencia=models.F("total_declarado")
+                    - models.F("total_esperado"),
+                ),
+                name="cierre_recaudacion_diferencia_coherente",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Cierre {self.pk} - turno {self.turno_id} - mozo {self.mozo_id}"
+
+
+class ImporteCierreRecaudacionMozo(models.Model):
+    cierre = models.ForeignKey(
+        CierreRecaudacionMozo,
+        on_delete=models.PROTECT,
+        related_name="importes",
+    )
+    medio = models.CharField(max_length=20, choices=CobroCuenta.Medio.choices)
+    importe_esperado = models.DecimalField(max_digits=12, decimal_places=2)
+    importe_declarado = models.DecimalField(max_digits=12, decimal_places=2)
+    diferencia = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        ordering = ["cierre_id", "medio"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["cierre", "medio"],
+                name="unique_medio_por_cierre_recaudacion",
+            ),
+            models.CheckConstraint(
+                condition=Q(medio__in=["EFECTIVO", "TRANSFERENCIA", "TARJETA"]),
+                name="importe_cierre_recaudacion_medio_valido",
+            ),
+            models.CheckConstraint(
+                condition=Q(importe_esperado__gte=0),
+                name="importe_cierre_recaudacion_esperado_no_negativo",
+            ),
+            models.CheckConstraint(
+                condition=Q(importe_declarado__gte=0),
+                name="importe_cierre_recaudacion_declarado_no_negativo",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    diferencia=models.F("importe_declarado")
+                    - models.F("importe_esperado"),
+                ),
+                name="importe_cierre_recaudacion_diferencia_coherente",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.cierre_id} - {self.medio}"
 
 
 class Pedido(models.Model):

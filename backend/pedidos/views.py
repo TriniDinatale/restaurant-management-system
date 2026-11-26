@@ -19,6 +19,7 @@ from usuarios.permissions import IsAdministrador, IsBarra, IsMozo, IsPreparador
 from .models import (
     AvisoCargaBarra,
     AvisoRetiro,
+    CierreRecaudacionMozo,
     CobroCuenta,
     Cuenta,
     DetallePedido,
@@ -33,6 +34,8 @@ from .models import (
 from .serializers import (
     AvisoCargaBarraSerializer,
     AvisoRetiroSerializer,
+    CierreRecaudacionMozoConsultaSerializer,
+    CierreRecaudacionMozoResumenSerializer,
     ControlRetiroBarraSerializer,
     CuentaConsumoSerializer,
     CobroCuentaCreateSerializer,
@@ -49,17 +52,25 @@ from .serializers import (
     SolicitudCancelacionPendienteSerializer,
     SolicitudCancelacionNotificacionSerializer,
     SolicitudCancelacionSerializer,
+    ConfirmarCierreRecaudacionMozoSerializer,
+    ConfirmarCierreGeneralSerializer,
     TurnoAperturaSerializer,
     TurnoMozoSerializer,
     TurnoSerializer,
 )
 from .services import (
+    CierreRecaudacionConflict,
     cantidad_disponible_cancelacion,
+    confirmar_cierre_recaudacion_mozo,
+    confirmar_cierre_general,
     detalles_vigentes_exist,
     detalles_vigentes_de_sector,
     estado_entrega,
     productos_pendientes_para_cierre,
+    resumen_cierre_general,
     total_vigente_cuenta,
+    turno_abierto_bloqueado,
+    validar_mozo_sin_cierre,
 )
 
 
@@ -140,6 +151,12 @@ class TurnoAbiertoConflict(APIException):
     default_code = "turno_abierto_conflict"
 
 
+class CierreRecaudacionAPIConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "El cierre no se puede confirmar con el estado actual."
+    default_code = "cierre_recaudacion_conflict"
+
+
 class AbrirTurnoView(generics.GenericAPIView):
     """POST /api/pedidos/turnos/ — apertura manual del turno general."""
 
@@ -176,6 +193,9 @@ class AbrirTurnoView(generics.GenericAPIView):
         try:
             with transaction.atomic():
                 if Turno.objects.filter(estado=Turno.Estado.ABIERTO).exists():
+                    existente = self.respuesta_existente(datos)
+                    if existente is not None:
+                        return existente
                     raise TurnoAbiertoConflict()
                 turno = Turno.objects.create(
                     tipo_turno=datos["tipo_turno"],
@@ -226,6 +246,254 @@ class TurnoActualView(generics.GenericAPIView):
         )
         return Response(
             {"abierto": True, "turno": serializer_class(turno).data},
+        )
+
+
+class CierreGeneralView(generics.GenericAPIView):
+    permission_classes = [IsBarraSector]
+    serializer_class = ConfirmarCierreGeneralSerializer
+
+    def get(self, request, pk):
+        turno = get_object_or_404(Turno.objects.select_related("abierto_por"), pk=pk)
+        try:
+            resumen = (
+                resumen_cierre_general(turno)
+                if turno.estado == Turno.Estado.ABIERTO else None
+            )
+        except DjangoValidationError as exc:
+            raise APIException(exc.messages[0]) from exc
+        return Response({
+            "turno": TurnoSerializer(turno).data,
+            "resumen": resumen,
+            "cierre": turno.cierre_general,
+        })
+
+    def post(self, request, pk):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            turno = confirmar_cierre_general(
+                turno_id=pk, confirmado_por=request.user,
+                revision=serializer.validated_data["revision"],
+            )
+        except Turno.DoesNotExist as exc:
+            raise Http404 from exc
+        except CierreRecaudacionConflict as exc:
+            raise CierreRecaudacionAPIConflict(exc.messages[0]) from exc
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages) from exc
+        return Response({
+            "turno": TurnoSerializer(turno).data,
+            "resumen": None,
+            "cierre": turno.cierre_general,
+        })
+
+
+class CierreRecaudacionMozoView(generics.GenericAPIView):
+    permission_classes = [IsBarraSector]
+    serializer_class = ConfirmarCierreRecaudacionMozoSerializer
+
+    @staticmethod
+    def cuentas_pendientes(mozo=None):
+        cuentas = Cuenta.objects.filter(
+            mozo_responsable__rol=User.Rol.MOZO,
+        ).filter(
+            Q(estado=Cuenta.Estado.ABIERTA) | Q(cobro__isnull=True),
+        )
+        if mozo is not None:
+            cuentas = cuentas.filter(mozo_responsable=mozo)
+        return cuentas
+
+    def resumen_mozo(self, turno, mozo):
+        cierre = (
+            CierreRecaudacionMozo.objects.filter(turno=turno, mozo=mozo)
+            .prefetch_related("importes")
+            .first()
+        )
+        if cierre is not None:
+            importes_por_medio = {
+                importe.medio: importe for importe in cierre.importes.all()
+            }
+            if set(importes_por_medio) != set(CobroCuenta.Medio.values):
+                raise APIException(
+                    "El cierre confirmado no contiene los tres medios de pago."
+                )
+            importes = [
+                {
+                    "medio": medio,
+                    "importe_esperado": importes_por_medio[medio].importe_esperado,
+                    "importe_declarado": importes_por_medio[medio].importe_declarado,
+                    "diferencia": importes_por_medio[medio].diferencia,
+                }
+                for medio in CobroCuenta.Medio.values
+            ]
+            cantidad_cobros = cierre.cantidad_cobros
+            total_esperado = cierre.total_esperado
+            total_declarado = cierre.total_declarado
+            total_diferencia = cierre.total_diferencia
+            cuentas_pendientes = 0
+            estado_cierre = "CONFIRMADO"
+            cierre_id = cierre.pk
+            fecha_confirmacion = cierre.fecha_confirmacion
+        else:
+            cobros = CobroCuenta.objects.filter(turno=turno, mozo=mozo)
+            importes_esperados = dict.fromkeys(
+                CobroCuenta.Medio.values,
+                Decimal("0.00"),
+            )
+            for item in (
+                ImportePagoCuenta.objects.filter(cobro__in=cobros)
+                .values("medio")
+                .annotate(total=Sum("importe"))
+            ):
+                if item["medio"] not in importes_esperados:
+                    raise APIException("Hay un cobro con un medio de pago inválido.")
+                importes_esperados[item["medio"]] = item["total"]
+
+            cantidad_cobros = cobros.count()
+            total_esperado = sum(
+                importes_esperados.values(),
+                Decimal("0.00"),
+            )
+            total_declarado = None
+            total_diferencia = None
+            cuentas_pendientes = self.cuentas_pendientes(mozo).count()
+            estado_cierre = (
+                "BLOQUEADO"
+                if cuentas_pendientes
+                else "PENDIENTE"
+                if cantidad_cobros
+                else "NO_REQUIERE_CIERRE"
+            )
+            cierre_id = None
+            fecha_confirmacion = None
+            importes = [
+                {
+                    "medio": medio,
+                    "importe_esperado": importes_esperados[medio],
+                    "importe_declarado": None,
+                    "diferencia": None,
+                }
+                for medio in CobroCuenta.Medio.values
+            ]
+
+        return CierreRecaudacionMozoResumenSerializer(
+            {
+                "mozo": {
+                    "id": mozo.pk,
+                    "nombre": mozo.get_full_name().strip() or mozo.username,
+                },
+                "cantidad_cobros": cantidad_cobros,
+                "estado_cierre": estado_cierre,
+                "requiere_cierre": cierre is None and cantidad_cobros > 0,
+                "cuentas_pendientes": cuentas_pendientes,
+                "tiene_cuentas_pendientes": cuentas_pendientes > 0,
+                "cierre_id": cierre_id,
+                "fecha_confirmacion": fecha_confirmacion,
+                "importes": importes,
+                "total_esperado": total_esperado,
+                "total_declarado": total_declarado,
+                "total_diferencia": total_diferencia,
+            }
+        ).data
+
+    def turno_para_consulta(self, datos):
+        turno = datos.get("turno_id")
+        if turno is None:
+            turno = Turno.objects.filter(estado=Turno.Estado.ABIERTO).first()
+            if turno is None:
+                raise CierreRecaudacionAPIConflict("No hay un turno abierto.")
+            return turno
+
+        mozo = datos["mozo_id"]
+        if (
+            turno.estado != Turno.Estado.ABIERTO
+            and not CierreRecaudacionMozo.objects.filter(
+                turno=turno,
+                mozo=mozo,
+            ).exists()
+        ):
+            raise Http404("No existe un cierre confirmado para ese mozo y turno.")
+        return turno
+
+    def get(self, request, *args, **kwargs):
+        consulta = CierreRecaudacionMozoConsultaSerializer(
+            data=request.query_params,
+        )
+        consulta.is_valid(raise_exception=True)
+        datos = consulta.validated_data
+        turno = self.turno_para_consulta(datos)
+        turno_data = TurnoMozoSerializer(turno).data
+
+        if "mozo_id" in datos:
+            return Response(
+                {
+                    "turno": turno_data,
+                    "mozo": self.resumen_mozo(turno, datos["mozo_id"]),
+                }
+            )
+
+        mozo_ids = set(
+            CobroCuenta.objects.filter(turno=turno).values_list(
+                "mozo_id",
+                flat=True,
+            )
+        )
+        mozo_ids.update(
+            CierreRecaudacionMozo.objects.filter(turno=turno).values_list(
+                "mozo_id",
+                flat=True,
+            )
+        )
+        mozo_ids.update(
+            self.cuentas_pendientes().values_list("mozo_responsable_id", flat=True)
+        )
+        mozos = User.objects.filter(
+            pk__in=mozo_ids,
+            rol=User.Rol.MOZO,
+        ).order_by("last_name", "first_name", "username", "pk")
+        return Response(
+            {
+                "turno": turno_data,
+                "mozos": [
+                    self.resumen_mozo(turno, mozo)
+                    for mozo in mozos
+                ],
+            }
+        )
+
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        datos = serializer.validated_data
+        try:
+            cierre = confirmar_cierre_recaudacion_mozo(
+                mozo=datos["mozo_id"],
+                confirmado_por=request.user,
+                clave_idempotencia=datos["clave_idempotencia"],
+                importes_declarados=datos["importes_declarados"],
+            )
+        except CierreRecaudacionConflict as exc:
+            raise CierreRecaudacionAPIConflict(exc.messages[0]) from exc
+        except DjangoValidationError as exc:
+            errores = (
+                exc.message_dict
+                if hasattr(exc, "message_dict")
+                else exc.messages
+            )
+            raise serializers.ValidationError(errores) from exc
+
+        cierre = (
+            CierreRecaudacionMozo.objects.select_related("turno", "mozo")
+            .prefetch_related("importes")
+            .get(pk=cierre.pk)
+        )
+        return Response(
+            {
+                "turno": TurnoMozoSerializer(cierre.turno).data,
+                "mozo": self.resumen_mozo(cierre.turno, cierre.mozo),
+            },
+            status=status.HTTP_200_OK,
         )
 
 
@@ -415,16 +683,16 @@ class CobrarCuentaView(generics.GenericAPIView):
 
                 # Orden de bloqueos: Mesa -> Cuenta -> Turno. El cierre general
                 # deberá respetarlo (y bloquear sus cuentas/mesas antes que el turno).
-                turno = (
-                    Turno.objects.select_for_update()
-                    .filter(estado=Turno.Estado.ABIERTO)
-                    .first()
-                )
+                turno = turno_abierto_bloqueado()
                 if turno is None:
                     raise CuentaCobroConflict(
                         "No hay un turno abierto. Solicitá a Barra que abra "
                         "el turno antes de cobrar."
                     )
+                try:
+                    validar_mozo_sin_cierre(turno, request.user.pk)
+                except CierreRecaudacionConflict as exc:
+                    raise CuentaCobroConflict(exc.messages[0]) from exc
 
                 cobro = CobroCuenta.objects.create(
                     cuenta=cuenta,
