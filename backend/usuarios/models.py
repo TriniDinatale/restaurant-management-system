@@ -44,6 +44,27 @@ class User(AbstractUser):
         related_name="usuarios",
     )
 
+    es_delivery = models.BooleanField(default=False)
+
+    class Meta(AbstractUser.Meta):
+        constraints = [
+            models.UniqueConstraint(
+                fields=["es_delivery"],
+                condition=models.Q(es_delivery=True),
+                name="unique_usuario_tecnico_delivery",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(es_delivery=False)
+                    | models.Q(
+                        rol="MOZO", is_active=False, is_staff=False,
+                        is_superuser=False,
+                    )
+                ),
+                name="usuario_delivery_sin_acceso",
+            ),
+        ]
+
     def clean(self):
         super().clean()
 

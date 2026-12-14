@@ -14,10 +14,11 @@ class Mesa(models.Model):
         SALON = "SALON", "Salón"
         VEREDA_A = "VEREDA_A", "Vereda A"
         VEREDA_B = "VEREDA_B", "Vereda B"
+        CALLE_SAN_MARTIN = "CALLE_SAN_MARTIN", "Calle San Martín"
 
     numero = models.PositiveIntegerField()
     zona = models.CharField(
-        max_length=10,
+        max_length=16,
         choices=Zona.choices,
         default=Zona.SALON,
     )
@@ -43,10 +44,17 @@ class Cuenta(models.Model):
         ABIERTA = "ABIERTA", "Abierta"
         CERRADA = "CERRADA", "Cerrada"
 
+    class Tipo(models.TextChoices):
+        SALON = "SALON", "Salón"
+        DELIVERY = "DELIVERY", "Delivery"
+
+    tipo = models.CharField(max_length=10, choices=Tipo.choices, default=Tipo.SALON)
     mesa = models.ForeignKey(
         Mesa,
         on_delete=models.PROTECT,
         related_name="cuentas",
+        null=True,
+        blank=True,
     )
 
     mozo_responsable = models.ForeignKey(
@@ -80,7 +88,20 @@ class Cuenta(models.Model):
                 condition=Q(estado="ABIERTA"),
                 name="unique_cuenta_abierta_por_mesa",
             ),
+            models.CheckConstraint(
+                condition=(
+                    Q(tipo="SALON", mesa__isnull=False)
+                    | Q(tipo="DELIVERY", mesa__isnull=True, mozo_responsable__isnull=False)
+                ),
+                name="cuenta_tipo_mesa_coherente",
+            ),
         ]
+
+    @property
+    def identificacion(self):
+        if self.tipo == self.Tipo.DELIVERY:
+            return f"Delivery #{self.pk}"
+        return self.mesa.identificacion
 
     def __str__(self):
         return f"Cuenta {self.pk} - {self.mesa} - {self.estado}"
@@ -380,6 +401,8 @@ class Pedido(models.Model):
         Mesa,
         on_delete=models.PROTECT,
         related_name="pedidos",
+        null=True,
+        blank=True,
     )
 
     mozo = models.ForeignKey(
@@ -399,7 +422,11 @@ class Pedido(models.Model):
     fecha_creacion = models.DateTimeField(
         auto_now_add=True,
     )
-    
+
+    clave_idempotencia_delivery = models.UUIDField(
+        null=True, blank=True, unique=True, editable=False,
+    )
+
     cuenta = models.ForeignKey(
         Cuenta,
         on_delete=models.PROTECT,
@@ -427,6 +454,13 @@ class Pedido(models.Model):
             if self.mesa_id != self.cuenta.mesa_id:
                 raise ValidationError(
                     {"mesa": "La mesa no coincide con la cuenta indicada."}
+                )
+            if self.cuenta.tipo == Cuenta.Tipo.DELIVERY and (
+                self.mozo_id != self.cuenta.mozo_responsable_id
+                or not self.mozo.es_delivery
+            ):
+                raise ValidationError(
+                    {"mozo": "El responsable debe ser el usuario técnico de Delivery."}
                 )
 
     
@@ -457,6 +491,7 @@ class Pedido(models.Model):
         pedido = Pedido.objects.select_for_update(of=("self",)).select_related(
             "mesa",
             "mozo",
+            "cuenta",
         ).get(pk=self.pk)
         from .services import detalles_vigentes_de_origen
 
@@ -477,9 +512,11 @@ class Pedido(models.Model):
             pedido=pedido,
             origen=origen,
             defaults={
-                "destinatario": pedido.mozo,
+                "destinatario": (
+                    None if pedido.cuenta.tipo == Cuenta.Tipo.DELIVERY else pedido.mozo
+                ),
                 "generado_por": usuario,
-                "mensaje": f"{pedido.mesa.identificacion} — {descripcion}",
+                "mensaje": f"{pedido.cuenta.identificacion} — {descripcion}",
             },
         )
         return aviso
@@ -647,6 +684,14 @@ class PreparacionPedidoSector(models.Model):
         EN_PREPARACION = "EN_PREPARACION", "En preparación"
         LISTO = "LISTO", "Listo"
 
+    class EstadoTicket(models.TextChoices):
+        HISTORICO = "HISTORICO", "Anterior al sistema de tickets"
+        PENDIENTE = "PENDIENTE", "Pendiente"
+        ENVIANDO = "ENVIANDO", "Enviando"
+        INCIERTO = "INCIERTO", "Resultado incierto"
+        IMPRESO = "IMPRESO", "Impreso"
+        OMITIDO = "OMITIDO", "Sin impresión"
+
     pedido = models.ForeignKey(
         Pedido,
         on_delete=models.CASCADE,
@@ -668,6 +713,18 @@ class PreparacionPedidoSector(models.Model):
     fecha_creacion = models.DateTimeField(
         auto_now_add=True,
     )
+
+    estado_ticket = models.CharField(
+        max_length=12, choices=EstadoTicket.choices, default=EstadoTicket.PENDIENTE,
+    )
+    ticket_intento = models.UUIDField(null=True, blank=True, editable=False)
+    ticket_contenido = models.JSONField(null=True, blank=True, editable=False)
+    ticket_revisado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="tickets_revisados",
+    )
+    ticket_revisado_en = models.DateTimeField(null=True, blank=True)
+    ticket_revision = models.TextField(blank=True, default="")
 
     class Meta:
         ordering = ["pedido_id", "sector__nombre"]
@@ -738,6 +795,8 @@ class AvisoRetiro(models.Model):
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
         related_name="avisos_retiro",
+        null=True,
+        blank=True,
     )
 
     generado_por = models.ForeignKey(

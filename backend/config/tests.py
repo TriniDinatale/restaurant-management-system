@@ -56,13 +56,17 @@ class WebInterfaceAccessTests(TestCase):
                 response = self.client.get(url)
                 self.assertRedirects(response, reverse("web-home"))
 
-    def test_mozo_and_barra_are_routed_to_tables(self):
+    def test_mozo_and_barra_are_routed_to_their_home_pages(self):
         for user in [self.mozo, self.barra_user]:
             with self.subTest(role=user.rol):
                 self.client.force_login(user)
+                home = (
+                    "web-barra-preparacion" if user.rol == User.Rol.BARRA
+                    else "web-mesas"
+                )
                 self.assertRedirects(
                     self.client.get(reverse("web-home")),
-                    reverse("web-mesas"),
+                    reverse(home),
                 )
                 response = self.client.get(reverse("web-mesas"))
                 self.assertEqual(response.status_code, 200)
@@ -73,11 +77,13 @@ class WebInterfaceAccessTests(TestCase):
                 self.assertContains(response, 'id="zones"')
                 self.assertContains(response, 'id="account-overlay"')
                 if user.rol == User.Rol.BARRA:
-                    self.assertContains(response, 'id="bar-retirements"')
-                    self.assertContains(response, 'id="bar-preparations"')
-                    self.assertContains(response, "Preparación de Barra")
+                    self.assertNotContains(response, 'id="bar-retirements"')
+                    preparation = self.client.get(reverse("web-barra-preparacion"))
+                    self.assertContains(preparation, 'id="bar-retirements"')
+                    self.assertContains(preparation, 'id="bar-preparations"')
+                    self.assertContains(preparation, "Preparación de Barra")
                     self.assertContains(
-                        response,
+                        preparation,
                         "Confirmá que recibiste y revisaste los productos",
                     )
                     cancellation_page = self.client.get(
@@ -101,8 +107,55 @@ class WebInterfaceAccessTests(TestCase):
                 self.assertContains(response, "Cerrar sesión")
                 self.assertRedirects(
                     self.client.get(reverse("web-pendiente")),
-                    reverse("web-mesas"),
+                    reverse(home),
                 )
+
+    def test_barra_pages_keep_only_their_own_panels_and_navigation(self):
+        self.client.force_login(self.barra_user)
+        pages = {
+            "web-barra-preparacion": ("Preparación y retiros", 'id="bar-preparations"'),
+            "web-mesas": ("Mesas", 'id="zones"'),
+            "web-barra-delivery": ("Delivery", 'id="delivery-panel"'),
+            "web-barra-turnos": ("Turnos", 'id="shift-open-form"'),
+            "web-barra-recaudacion": ("Recaudación", 'id="bar-revenue-close"'),
+        }
+        for name, (label, panel) in pages.items():
+            with self.subTest(page=name):
+                response = self.client.get(reverse(name))
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, panel)
+                self.assertContains(response, f'aria-current="page">{label}</a>')
+                self.assertContains(response, 'id="notification-toggle"')
+                for other_name, (_, other_panel) in pages.items():
+                    if other_name != name:
+                        self.assertNotContains(response, other_panel)
+                    self.assertContains(response, f'href="{reverse(other_name)}"')
+                if name == "web-barra-recaudacion":
+                    self.assertContains(response, 'id="shift-close-submit"')
+                if name == "web-barra-delivery":
+                    self.assertContains(response, 'usuarios/delivery.js?v=')
+
+    def test_barra_pages_are_restricted_by_role_and_sector(self):
+        pages = [
+            "web-barra-preparacion", "web-barra-delivery",
+            "web-barra-turnos", "web-barra-recaudacion",
+        ]
+        other_barra = User.objects.create_user(
+            username="barra_salon", password="test-password",
+            rol=User.Rol.BARRA, sector=self.salon,
+        )
+        for user, destination in [
+            (None, "web-home"), (self.mozo, "web-mesas"),
+            (other_barra, "web-mesas"), (self.admin, "web-admin"),
+            (self.cocina, "web-pendiente"),
+        ]:
+            if user is None:
+                self.client.logout()
+            else:
+                self.client.force_login(user)
+            for name in pages:
+                with self.subTest(user=user, page=name):
+                    self.assertRedirects(self.client.get(reverse(name)), reverse(destination))
 
     def test_administrator_is_routed_to_admin_panel(self):
         self.client.force_login(self.admin)
@@ -136,7 +189,7 @@ class WebInterfaceAccessTests(TestCase):
     def test_other_roles_cannot_access_admin_panel(self):
         expected = {
             self.mozo: reverse("web-mesas"),
-            self.barra_user: reverse("web-mesas"),
+            self.barra_user: reverse("web-barra-preparacion"),
             self.cocina: reverse("web-pendiente"),
         }
         for user, destination in expected.items():
@@ -211,7 +264,7 @@ class ShiftPanelWebTests(TestCase):
 
     def test_panel_only_for_barra_sector(self):
         self.client.force_login(self.barra_user)
-        response = self.client.get(reverse("web-mesas"))
+        response = self.client.get(reverse("web-barra-turnos"))
         for fragment in [
             'id="shift-panel"',
             'id="shift-open-form"',
@@ -221,6 +274,7 @@ class ShiftPanelWebTests(TestCase):
             "Abrir turno",
         ]:
             self.assertContains(response, fragment)
+        response = self.client.get(reverse("web-barra-recaudacion"))
         for fragment in [
             'id="shift-close"',
             'id="shift-close-submit"',
@@ -243,7 +297,7 @@ class ShiftPanelWebTests(TestCase):
 
     def test_revenue_close_section_only_for_barra_sector(self):
         self.client.force_login(self.barra_user)
-        response = self.client.get(reverse("web-mesas"))
+        response = self.client.get(reverse("web-barra-recaudacion"))
         for fragment in [
             'id="bar-revenue-close"',
             "Cierre de recaudación",

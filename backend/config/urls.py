@@ -4,6 +4,7 @@ from django.urls import include, path
 
 from .views import (
     web_admin,
+    web_barra,
     web_cancelaciones,
     web_home,
     web_mesas,
@@ -18,6 +19,10 @@ def health_check(request):
 urlpatterns = [
     path("", web_home, name="web-home"),
     path("mesas/", web_mesas, name="web-mesas"),
+    path("barra/preparacion/", web_barra, {"pagina": "preparacion"}, name="web-barra-preparacion"),
+    path("barra/delivery/", web_barra, {"pagina": "delivery"}, name="web-barra-delivery"),
+    path("barra/turnos/", web_barra, {"pagina": "turnos"}, name="web-barra-turnos"),
+    path("barra/recaudacion/", web_barra, {"pagina": "recaudacion"}, name="web-barra-recaudacion"),
     path("pendiente/", web_pendiente, name="web-pendiente"),
     path("cancelaciones/", web_cancelaciones, name="web-cancelaciones"),
     path("panel-admin/", web_admin, name="web-admin"),

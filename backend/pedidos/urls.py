@@ -19,6 +19,10 @@ from .views import (
     ConfirmarRetiroView,
     ControlRetiroBarraListView,
     CobrarCuentaView,
+    CobrarCuentaDeliveryView,
+    CuentasDeliveryView,
+    CuentaDeliveryDetalleView,
+    PedidoDeliveryCreateView,
     CuentaConsumoView,
     MesaListView,
     BarraPedidoCreateView,
@@ -34,6 +38,7 @@ from .views import (
     SolicitudCancelacionCreateView,
     SolicitudesCancelacionPendientesView,
 )
+from .tickets_api import TicketsListView, TicketRevisionView
 
 urlpatterns = [
     path(
@@ -43,6 +48,12 @@ urlpatterns = [
     ),
     
     path("mesas/", MesaListView.as_view(), name="mesa-list"),
+    path("delivery/cuentas/", CuentasDeliveryView.as_view(), name="delivery-cuentas"),
+    path("delivery/cuentas/<int:pk>/", CuentaDeliveryDetalleView.as_view(), name="delivery-cuenta-detalle"),
+    path("delivery/cuentas/<int:pk>/pedidos/", PedidoDeliveryCreateView.as_view(), name="delivery-pedido-create"),
+    path("delivery/cuentas/<int:pk>/cobrar/", CobrarCuentaDeliveryView.as_view(), name="delivery-cuenta-cobrar"),
+    path("tickets/", TicketsListView.as_view(), name="ticket-list"),
+    path("tickets/<int:pk>/revision/", TicketRevisionView.as_view(), name="ticket-revision"),
     path("historial/turnos/", HistorialTurnosListView.as_view(), name="historial-turnos"),
     path("historial/turnos/<int:pk>/", HistorialTurnoDetailView.as_view(), name="historial-turno"),
     path("historial/cierres/", HistorialCierresListView.as_view(), name="historial-cierres"),

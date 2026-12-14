@@ -9,7 +9,8 @@
     <link rel="stylesheet" href="{% static 'usuarios/app.css' %}?v={{ STATIC_ASSET_VERSION|urlencode }}">
     <script src="{% static 'usuarios/app.js' %}?v={{ STATIC_ASSET_VERSION|urlencode }}" defer></script>
 </head>
-<body data-page="{% block page_name %}{% endblock %}">
+<body data-page="{% block page_name %}{% endblock %}"{% if barra_navigation %} class="barra-layout"{% endif %}>
+    {% if barra_navigation %}{% include "usuarios/_barra_navigation.html" %}{% endif %}
     {% block content %}{% endblock %}
 </body>
 </html>

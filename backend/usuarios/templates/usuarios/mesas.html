@@ -1,5 +1,6 @@
 {% extends "usuarios/base.html" %}
-{% block title %}Mesas · Gestión del restaurante{% endblock %}
+{% load static %}
+{% block title %}{% if pagina_barra == "preparacion" %}Preparación y retiros{% elif pagina_barra == "delivery" %}Delivery{% elif pagina_barra == "turnos" %}Turnos{% elif pagina_barra == "recaudacion" %}Recaudación{% else %}Mesas{% endif %} · Gestión del restaurante{% endblock %}
 {% block page_name %}mesas{% endblock %}
 {% block content %}
 <header class="topbar">
@@ -18,9 +19,14 @@
 <main class="page-shell">
 
     <div id="page-message" class="message" role="alert" aria-live="polite" hidden></div>
+    {% if pagina_barra and pagina_barra != "mesas" %}
+    <section class="page-heading"><h1>{% if pagina_barra == "preparacion" %}Preparación y retiros{% elif pagina_barra == "delivery" %}Delivery{% elif pagina_barra == "turnos" %}Turnos{% else %}Recaudación{% endif %}</h1></section>
+    {% endif %}
+    {% if not pagina_barra or pagina_barra == "mesas" %}
     <p id="loading-message" class="loading-message" role="status">Cargando mesas y cuentas…</p>
+    {% endif %}
 
-    {% if puede_gestionar_turno %}
+    {% if puede_gestionar_turno and pagina_barra == "turnos" or puede_gestionar_turno and pagina_barra == "recaudacion" %}
     <section id="shift-panel" class="shift-panel" aria-labelledby="shift-title">
         <div class="bar-retirements-heading">
             <div>
@@ -29,13 +35,13 @@
             </div>
             <div class="shift-actions">
                 <span id="shift-status" class="shift-badge" role="status">Cargando turno…</span>
-                <a class="button button-secondary" href="#bar-revenue-close">
+                {% if pagina_barra == "turnos" %}<a class="button button-secondary" href="{% url 'web-barra-recaudacion' %}">
                     Cierre de recaudación
-                </a>
+                </a>{% endif %}
             </div>
         </div>
         <p id="shift-message" class="message" role="status" aria-live="polite" hidden></p>
-        <form id="shift-open-form" class="shift-form" novalidate hidden>
+        {% if pagina_barra == "turnos" %}<form id="shift-open-form" class="shift-form" novalidate hidden>
             <div class="shift-field">
                 <label for="shift-type">Turno</label>
                 <select id="shift-type" name="tipo_turno" required>
@@ -60,7 +66,7 @@
             <button id="shift-open-button" class="button button-primary" type="submit">
                 Abrir turno
             </button>
-        </form>
+        </form>{% endif %}
         <dl id="shift-current" class="shift-details" hidden>
             <div><dt>Turno</dt><dd id="shift-current-type"></dd></div>
             <div><dt>Estado</dt><dd id="shift-current-state"></dd></div>
@@ -68,7 +74,7 @@
             <div><dt>Abierto por</dt><dd id="shift-current-opened-by"></dd></div>
             <div><dt>Caja inicial</dt><dd id="shift-current-amount"></dd></div>
         </dl>
-        <section id="shift-close" class="bar-revenue-detail" aria-labelledby="shift-close-title" hidden>
+        {% if pagina_barra == "recaudacion" %}<section id="shift-close" class="bar-revenue-detail" aria-labelledby="shift-close-title" hidden>
             <h3 id="shift-close-title">Cierre general del turno</h3>
             <p id="shift-close-pending" class="message" role="status" aria-live="polite"></p>
             <dl class="bar-revenue-totals">
@@ -80,10 +86,10 @@
             <button id="shift-close-submit" class="button button-primary" type="button" disabled>
                 Confirmar cierre general
             </button>
-        </section>
+        </section>{% endif %}
     </section>
     {% endif %}
-    {% if puede_gestionar_turno %}
+    {% if puede_gestionar_turno and pagina_barra == "recaudacion" %}
     <section
         id="bar-revenue-close"
         class="bar-revenue-close shift-panel"
@@ -228,6 +234,61 @@
         </section>
     </section>
     {% endif %}
+    {% if puede_gestionar_turno and pagina_barra == "delivery" %}
+    <section id="delivery-panel" class="shift-panel delivery-panel" aria-labelledby="delivery-title">
+        <div class="bar-retirements-heading">
+            <div>
+                <p class="eyebrow">DELIVERY</p>
+                <h2 id="delivery-title">Pedidos DELIVERY</h2>
+                <p class="intro">Cada cuenta corresponde a un delivery independiente.</p>
+            </div>
+            <div class="shift-actions">
+                <button id="delivery-refresh" class="button button-quiet" type="button">Actualizar</button>
+                <button id="delivery-new" class="button button-primary" type="button">Nuevo delivery</button>
+            </div>
+        </div>
+        <p id="delivery-message" class="message" role="status" aria-live="polite" hidden></p>
+        <div id="delivery-accounts" class="delivery-accounts" aria-label="Cuentas DELIVERY abiertas"></div>
+        <section id="delivery-detail" class="bar-revenue-detail" aria-live="polite" hidden>
+            <h3 id="delivery-detail-title"></h3>
+            <div id="delivery-consumption" class="account-consumption"></div>
+            <p id="delivery-total" class="consumption-total"></p>
+            <p class="intro">La preparación de BARRA y la recepción de cocina se confirman en <a href="{% url 'web-barra-preparacion' %}">Preparación y retiros</a>.</p>
+            <button id="delivery-add" class="button button-secondary" type="button">Agregar productos</button>
+            <form id="delivery-payment" class="account-payment" novalidate>
+                <h3>Cobrar y cerrar</h3>
+                <div class="payment-methods">
+                    <label for="delivery-payment-efectivo">Efectivo</label>
+                    <input id="delivery-payment-efectivo" type="text" inputmode="decimal" autocomplete="off" placeholder="0,00">
+                    <label for="delivery-payment-transferencia">Transferencia</label>
+                    <input id="delivery-payment-transferencia" type="text" inputmode="decimal" autocomplete="off" placeholder="0,00">
+                    <label for="delivery-payment-tarjeta">Tarjeta</label>
+                    <input id="delivery-payment-tarjeta" type="text" inputmode="decimal" autocomplete="off" placeholder="0,00">
+                </div>
+                <p id="delivery-payment-status" class="payment-difference" aria-live="polite"></p>
+                <button id="delivery-payment-submit" class="button button-primary" type="submit" disabled>Cobrar y cerrar</button>
+            </form>
+        </section>
+        <section id="delivery-order" class="bar-revenue-detail" aria-labelledby="delivery-order-title" hidden>
+            <h3 id="delivery-order-title"></h3>
+            <div class="delivery-product-fields">
+                <label for="delivery-product">Producto</label>
+                <select id="delivery-product"></select>
+                <label for="delivery-quantity">Cantidad</label>
+                <input id="delivery-quantity" type="number" min="1" step="1" inputmode="numeric" value="1">
+                <button id="delivery-product-add" class="button button-secondary" type="button">Agregar producto</button>
+            </div>
+            <div id="delivery-order-items" class="order-summary"></div>
+            <p id="delivery-order-total" class="order-total"></p>
+            <div class="shift-actions">
+                <button id="delivery-order-cancel" class="button button-quiet" type="button">Cancelar</button>
+                <button id="delivery-order-submit" class="button button-primary" type="button">Enviar pedido</button>
+            </div>
+        </section>
+    </section>
+    <script src="{% static 'usuarios/delivery.js' %}?v={{ STATIC_ASSET_VERSION|urlencode }}" defer></script>
+    {% endif %}
+    {% if not pagina_barra or pagina_barra == "preparacion" %}
     <section
         id="bar-preparations"
         class="bar-retirements"
@@ -268,7 +329,9 @@
         </p>
         <div id="bar-retirements-list" class="bar-retirement-list" aria-live="polite"></div>
     </section>
+    {% endif %}
 
+    {% if not pagina_barra or pagina_barra == "mesas" %}
     <section class="page-heading">
         <div>
             <h1>Mesas</h1>
@@ -277,7 +340,9 @@
     </section>
 
     <div id="zones" class="zones" aria-live="polite"></div>
+    {% endif %}
 </main>
+{% if not pagina_barra or pagina_barra == "mesas" %}
 <div id="account-overlay" class="account-overlay" hidden>
     <section
         id="account-panel"
@@ -419,4 +484,5 @@
         </form>
     </section>
 </div>
+{% endif %}
 {% endblock %}

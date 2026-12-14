@@ -106,6 +106,110 @@ def preparar_pedido_para_cierre(pedido, estado=PreparacionPedidoSector.Estado.LI
             },
         )
 
+
+class MesaDemoraComidaTests(APITestCase):
+    def setUp(self):
+        self.salon = Sector.objects.create(nombre=Sector.Nombre.SALON)
+        self.barra = Sector.objects.create(nombre=Sector.Nombre.BARRA)
+        self.pizza = Sector.objects.create(nombre=Sector.Nombre.PIZZA)
+        self.platos = Sector.objects.create(nombre=Sector.Nombre.PLATOS)
+        self.mozo = User.objects.create_user(
+            username="mozo_plano", rol=User.Rol.MOZO, sector=self.salon,
+        )
+        self.operador = User.objects.create_user(
+            username="barra_plano", rol=User.Rol.BARRA, sector=self.barra,
+        )
+        self.mesa = Mesa.objects.create(numero=1)
+        self.cuenta = Cuenta.objects.create(mesa=self.mesa, mozo_responsable=self.mozo)
+        categoria = Categoria.objects.create(nombre="Plano")
+        self.productos = {
+            sector.nombre: Producto.objects.create(
+                nombre=sector.nombre, precio=Decimal("10.00"),
+                categoria=categoria, sector_destino=sector,
+            )
+            for sector in (self.barra, self.pizza, self.platos)
+        }
+        self.client.force_authenticate(user=self.mozo)
+
+    def crear_pedido(self, sectores, minutos):
+        pedido = Pedido.objects.create(mesa=self.mesa, cuenta=self.cuenta, mozo=self.mozo)
+        fecha = timezone.now() - timedelta(minutes=minutos)
+        Pedido.objects.filter(pk=pedido.pk).update(fecha_creacion=fecha)
+        for sector in sectores:
+            DetallePedido.objects.create(
+                pedido=pedido, producto=self.productos[sector], cantidad=2,
+            )
+        return pedido, fecha
+
+    def fecha_plano(self):
+        response = self.client.get(reverse("mesa-list"))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return next(mesa for mesa in response.data if mesa["id"] == self.mesa.pk)[
+            "comida_pendiente_desde"
+        ]
+
+    def test_sin_pedidos_o_solo_bebidas_no_hay_contador(self):
+        self.assertIsNone(self.fecha_plano())
+        self.crear_pedido([Sector.Nombre.BARRA], 30)
+        self.assertIsNone(self.fecha_plano())
+
+    def test_comida_pendiente_usa_fecha_mas_antigua_hasta_su_retiro(self):
+        anterior, fecha_anterior = self.crear_pedido([Sector.Nombre.PIZZA, Sector.Nombre.PLATOS], 30)
+        posterior, fecha_posterior = self.crear_pedido([Sector.Nombre.PLATOS], 10)
+        AvisoRetiro.objects.create(
+            pedido=anterior, origen=AvisoRetiro.Origen.BARRA, mensaje="Retiro",
+        )
+        self.assertEqual(datetime.fromisoformat(self.fecha_plano()), fecha_anterior)
+        AvisoRetiro.objects.create(
+            pedido=posterior, origen=AvisoRetiro.Origen.COCINA, mensaje="Retiro",
+        )
+        self.assertEqual(datetime.fromisoformat(self.fecha_plano()), fecha_anterior)
+        AvisoRetiro.objects.filter(pedido=posterior).delete()
+        AvisoRetiro.objects.create(
+            pedido=anterior, origen=AvisoRetiro.Origen.COCINA, mensaje="Retiro",
+        )
+        self.assertEqual(datetime.fromisoformat(self.fecha_plano()), fecha_posterior)
+        AvisoRetiro.objects.create(
+            pedido=posterior, origen=AvisoRetiro.Origen.COCINA, mensaje="Retiro",
+        )
+        self.assertIsNone(self.fecha_plano())
+
+    def test_cancelar_comida_antigua_conserva_demora_de_comida_mas_reciente(self):
+        anterior, _ = self.crear_pedido([Sector.Nombre.PIZZA], 30)
+        _, fecha_posterior = self.crear_pedido([Sector.Nombre.PLATOS], 10)
+        SolicitudCancelacionDetalle.objects.create(
+            detalle=anterior.detalles.get(), solicitante=self.mozo, cantidad=2,
+            clave_idempotencia=uuid4(), motivo="Cancelacion",
+            estado=SolicitudCancelacionDetalle.Estado.ACEPTADA,
+        )
+        self.assertEqual(datetime.fromisoformat(self.fecha_plano()), fecha_posterior)
+
+    def test_cancelacion_aceptada_total_se_excluye_pero_parcial_no(self):
+        pedido, fecha = self.crear_pedido([Sector.Nombre.PIZZA], 20)
+        detalle = pedido.detalles.get()
+        SolicitudCancelacionDetalle.objects.create(
+            detalle=detalle, solicitante=self.mozo, cantidad=1,
+            clave_idempotencia=uuid4(), motivo="Cancelacion",
+            estado=SolicitudCancelacionDetalle.Estado.ACEPTADA,
+        )
+        self.assertEqual(datetime.fromisoformat(self.fecha_plano()), fecha)
+        SolicitudCancelacionDetalle.objects.create(
+            detalle=detalle, solicitante=self.mozo, cantidad=1,
+            clave_idempotencia=uuid4(), motivo="Cancelacion",
+            estado=SolicitudCancelacionDetalle.Estado.ACEPTADA,
+        )
+        self.assertIsNone(self.fecha_plano())
+
+    def test_cuenta_cerrada_no_aparece_y_consulta_no_crece_por_mesa(self):
+        self.crear_pedido([Sector.Nombre.PIZZA], 20)
+        self.cuenta.cerrar()
+        Mesa.objects.create(numero=2)
+        with self.assertNumQueries(1):
+            self.assertIsNone(self.fecha_plano())
+        self.client.force_authenticate(user=self.operador)
+        self.assertIsNone(self.fecha_plano())
+
+
 class PedidoModelTests(TestCase):
     def setUp(self):
         self.salon = Sector.objects.create(
@@ -3119,8 +3223,12 @@ class AvisoRetiroOriginMigrationTests(TransactionTestCase):
 
     def setUp(self):
         executor = MigrationExecutor(connection)
+        destinos_originales = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(destinos_originales))
         executor.migrate(self.migrate_from)
-        old_apps = executor.loader.project_state(self.migrate_from).apps
+        old_apps = executor.loader.project_state(
+            self.migrate_from + executor.loader.graph.leaf_nodes("usuarios")
+        ).apps
         SectorHistorico = old_apps.get_model("usuarios", "Sector")
         UserHistorico = old_apps.get_model("usuarios", "User")
         MesaHistorica = old_apps.get_model("pedidos", "Mesa")

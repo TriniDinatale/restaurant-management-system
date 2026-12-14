@@ -33,6 +33,7 @@ function createApp() {
         },
     };
     const window = {
+        addEventListener() {},
         setTimeout(callback, delay) {
             const id = ++nextTimer;
             timers.set(id, { callback, at: now + delay });
@@ -74,6 +75,292 @@ function revenueData() {
         },
     };
 }
+
+test("plano muestra demora de comida y conserva la selección de mesa", () => {
+    const app = createApp();
+    app.context.now = Date.parse("2026-01-01T12:05:00Z");
+    app.context.mesa = {
+        id: 7, numero: 7, identificacion: "Mesa 7",
+        comida_pendiente_desde: "2026-01-01T12:00:00Z",
+    };
+    app.context.cuenta = {
+        id: 3, mesa: 7, mozo_responsable_id: 1, mozo_responsable_nombre: "Mozo",
+    };
+    app.run(`
+        Date.now = () => now;
+        currentUser = { id: 1, rol: "MOZO" };
+        makeElement = (tag, className, text) => ({
+            tag, className, textContent: text || "", dataset: {}, children: [],
+            attributes: {}, append(child) { this.children.push(child); },
+            setAttribute(name, value) { this.attributes[name] = value; },
+            addEventListener(name, callback) { this[name] = callback; },
+        });
+        openAccountForm = (table, account) => { window.selected = [table, account]; };
+    `);
+    const button = app.run("renderTableButton(mesa, cuenta)");
+    assert.equal(button.children[0].textContent, "7");
+    assert.equal(button.children[1].textContent, "5 min");
+    assert.equal(button.attributes["aria-describedby"], "table-wait-7");
+    button.click();
+    assert.equal(app.context.window.selected[0], app.context.mesa);
+    assert.equal(app.context.window.selected[1], app.context.cuenta);
+
+    app.document.getElementById("zones").querySelectorAll = () => [button.children[1]];
+    app.context.now += 60000;
+    app.run("updateTableWaitTimes()");
+    assert.equal(button.children[1].textContent, "6 min");
+
+    app.context.mesa.comida_pendiente_desde = null;
+    assert.equal(app.run("renderTableButton(mesa, cuenta)").children.length, 1);
+});
+
+test("plano ubica las 89 mesas declaradas sin solaparse", () => {
+    const app = createApp();
+    const layout = app.run("TABLE_LAYOUT");
+    const allPositions = [];
+    for (const [zone, count] of Object.entries({
+        SALON: 39, VEREDA_A: 16, VEREDA_B: 20, CALLE_SAN_MARTIN: 14,
+    })) {
+        const positions = layout[zone];
+        assert.deepEqual(Object.keys(positions).map(Number), Array.from({ length: count }, (_, i) => i + 1));
+        allPositions.push(...Object.values(positions));
+    }
+    for (let i = 0; i < allPositions.length; i++) {
+        for (let j = i + 1; j < allPositions.length; j++) {
+            const a = allPositions[i];
+            const b = allPositions[j];
+            assert.ok(Math.hypot(a.x - b.x, a.y - b.y) >= 90);
+        }
+    }
+    const position = (zone, number) => [layout[zone][number].x, layout[zone][number].y];
+    assert.deepEqual(position("SALON", 1), [110, 395]);
+    for (let column = 0; column < 4; column++) {
+        const entries = Array.from({ length: 5 }, (_, row) => position("SALON", 2 + column * 5 + row));
+        assert.deepEqual(entries.map(([x]) => x), Array(5).fill(230 + column * 100));
+        assert.deepEqual(entries.map(([, y]) => y), [395, 495, 595, 695, 795]);
+    }
+    assert.deepEqual(position("SALON", 22), [630, 395]);
+    for (const [row, numbers] of [[495, [23, 24]], [595, [25, 26]]]) {
+        numbers.forEach((number, index) => assert.deepEqual(position("SALON", number), [710 + index * 100, row]));
+    }
+    for (const [row, numbers] of [
+        [1055, [37, 34, 31, 27]],
+        [1155, [38, 35, 32, 28]],
+        [1255, [39, 36, 33, 29]],
+    ]) {
+        numbers.forEach((number, index) => assert.deepEqual(position("SALON", number), [540 + index * 100, row]));
+    }
+    assert.deepEqual(position("SALON", 30), [840, 1355]);
+    for (let i = 0; i < 7; i++) {
+        assert.deepEqual(position("VEREDA_A", i + 1), [100 + i * 100, 205]);
+        assert.deepEqual(position("CALLE_SAN_MARTIN", i * 2 + 1), [1210, 520 + i * 100]);
+        assert.deepEqual(position("CALLE_SAN_MARTIN", i * 2 + 2), [1310, 520 + i * 100]);
+    }
+    for (let i = 0; i < 6; i++) {
+        assert.deepEqual(position("VEREDA_A", i + 8), [130 + i * 100, 105]);
+    }
+    assert.deepEqual(position("VEREDA_A", 14), [1065, 105]);
+    assert.deepEqual(position("VEREDA_A", 15), [965, 205]);
+    assert.deepEqual(position("VEREDA_A", 16), [1065, 205]);
+    const veredaRows = [420, 520, 620, 720, 820, 1030, 1130, 1230, 1330, 1430];
+    for (let i = 0; i < 10; i++) {
+        assert.deepEqual(position("VEREDA_B", i + 1), [965, veredaRows[i]]);
+        assert.deepEqual(position("VEREDA_B", i + 11), [1065, veredaRows[i]]);
+    }
+    assert.ok(Math.max(...Object.values(layout.VEREDA_A).map((p) => p.y))
+        < Math.min(...Object.values(layout.SALON).map((p) => p.y)));
+    assert.ok(Math.max(...Object.values(layout.SALON).map((p) => p.x))
+        < Math.min(...Object.values(layout.VEREDA_B).map((p) => p.x)));
+    assert.ok(Math.max(...Object.values(layout.VEREDA_B).map((p) => p.x))
+        < Math.min(...Object.values(layout.CALLE_SAN_MARTIN).map((p) => p.x)));
+});
+
+test("plano conserva selección por ID, contadores, mesas sin posición y desplazamiento", () => {
+    const app = createApp();
+    app.run(`
+        currentUser = { id: 1, rol: "MOZO" };
+        captureListView = () => ({});
+        restoreListView = () => {};
+        makeElement = (tag, className, text) => ({
+            tag, className, textContent: text || "", dataset: {}, children: [],
+            attributes: {}, style: {
+                setProperty(name, value) { this[name] = value; },
+                removeProperty(name) { delete this[name]; },
+            },
+            get childElementCount() { return this.children.length; },
+            append(child) { this.children.push(child); },
+            focus() { window.scrollFocused = true; },
+            setAttribute(name, value) { this.attributes[name] = value; },
+            addEventListener(name, callback) { this[name] = callback; },
+        });
+        openAccountForm = (table, account) => { window.selected = [table, account]; };
+    `);
+    const container = app.document.getElementById("zones");
+    container.children = [];
+    container.replaceChildren = () => { container.children = []; };
+    container.append = (child) => {
+        container.children.push(child);
+        child.remove = () => { container.children = container.children.filter((item) => item !== child); };
+    };
+    const previousScroll = { scrollLeft: 120, scrollTop: 230 };
+    container.querySelector = (selector) => (
+        selector === ".floor-plan-scroll" ? previousScroll : null
+    );
+    app.document.activeElement = previousScroll;
+    app.context.mesas = [
+        { id: 10, numero: 1, zona: "SALON", identificacion: "Salón · Mesa 1" },
+        { id: 20, numero: 1, zona: "VEREDA_A", identificacion: "Vereda A · Mesa 1" },
+        { id: 214, numero: 14, zona: "VEREDA_A", identificacion: "Vereda A · Mesa 14" },
+        { id: 215, numero: 15, zona: "VEREDA_A", identificacion: "Vereda A · Mesa 15" },
+        { id: 216, numero: 16, zona: "VEREDA_A", identificacion: "Vereda A · Mesa 16" },
+        { id: 30, numero: 1, zona: "VEREDA_B", identificacion: "Vereda B · Mesa 1" },
+        { id: 50, numero: 1, zona: "CALLE_SAN_MARTIN", identificacion: "Calle · Mesa 1" },
+        { id: 39, numero: 39, zona: "SALON", identificacion: "Salón · Mesa 39" },
+        { id: 40, numero: 40, zona: "SALON", identificacion: "Salón · Mesa 40" },
+    ];
+    app.context.cuentas = [{ id: 5, mesa: 20, mozo_responsable_id: 1 }];
+    app.run("renderTables(mesas, cuentas)");
+    const scroll = container.children[1];
+    assert.equal(scroll.className, "floor-plan-scroll");
+    assert.equal(scroll.scrollLeft, 120);
+    assert.equal(scroll.scrollTop, 230);
+    assert.equal(app.context.window.scrollFocused, true);
+    const plan = scroll.children[0];
+    assert.equal(plan.className, "floor-plan");
+    assert.equal(plan.children.filter((child) => child.className === "floor-sidewalk").length, 1);
+    assert.equal(plan.children.find((child) => child.textContent === "Esquina").className, "floor-reference");
+    assert.equal(plan.children.filter((child) => child.className.startsWith("floor-zone ")).length, 4);
+    assert.equal(plan.children.find((child) => child.className.includes("floor-stage")).textContent, "Escenario");
+    const buttons = plan.children.filter((child) => child.className.includes("floor-table"));
+    assert.equal(buttons.length, 8);
+    for (const id of [10, 20, 30, 50, 214, 215, 216]) {
+        buttons.find((button) => button.dataset.tableId === String(id)).click();
+        assert.equal(app.context.window.selected[0].id, id);
+    }
+    assert.equal(app.context.window.selected[1], undefined);
+    const table39 = buttons.find((button) => button.dataset.tableId === "39");
+    assert.equal(table39.style.left, "540px");
+    assert.equal(table39.style.top, "1255px");
+    table39.click();
+    assert.equal(app.context.window.selected[0].id, 39);
+    assert.equal(container.children[2].textContent, "Mesas sin posición configurada");
+    assert.equal(container.children[3].children[0].dataset.tableId, "40");
+    const veredaButton = buttons.find((button) => button.dataset.tableId === "20");
+    assert.equal(veredaButton.dataset.tableId, "20");
+    veredaButton.click();
+    assert.equal(app.context.window.selected[0].id, 20);
+    assert.equal(app.context.window.selected[1].id, 5);
+    const controls = container.children[0];
+    container.querySelector = (selector) => container.children.find(
+        (child) => `.${child.className}` === selector,
+    ) || null;
+    app.document.activeElement = null;
+    app.run("renderTables(mesas, cuentas)");
+    assert.equal(container.children[0], controls);
+    assert.equal(container.children[1].scrollLeft, 120);
+    assert.equal(container.children[1].scrollTop, 230);
+});
+
+test("plano móvil ajusta el bar completo y permite acercar zonas sin perder el zoom", () => {
+    const app = createApp();
+    Object.assign(app.context.window, {
+        innerWidth: 375, innerHeight: 812, scrollY: 0,
+        getComputedStyle: () => ({ maxHeight: "600px" }),
+    });
+    app.run(`
+        makeElement = (tag, className, text) => ({
+            tag, className, textContent: text || "", children: [], attributes: {},
+            append(child) { this.children.push(child); },
+            setAttribute(name, value) { this.attributes[name] = value; },
+            addEventListener(name, callback) { this[name] = callback; },
+        });
+    `);
+    app.context.scroll = {
+        clientWidth: 320, clientHeight: 580, scrollLeft: 0, scrollTop: 0,
+        getBoundingClientRect: () => ({ top: 120 }),
+    };
+    const style = {
+        setProperty(name, value) { this[name] = value; },
+        removeProperty(name) { delete this[name]; },
+    };
+    app.context.plan = { style };
+    app.context.scroll.querySelector = () => app.context.plan;
+    app.context.container = { querySelector: () => app.context.scroll };
+    app.run("applyFloorPlanZoom(scroll, plan)");
+    assert.ok(style.zoom * 1380 <= 320);
+    assert.ok(style.zoom * 1510 <= 580);
+    const controls = app.run("createFloorPlanControls(container)");
+    controls.children[2].click();
+    assert.equal(style.zoom, 0.6);
+    controls.children[3].value = "VEREDA_B";
+    controls.children[3].change();
+    assert.equal(app.context.scroll.scrollLeft, 1015 * 0.6 - 160);
+    assert.equal(app.context.scroll.scrollTop, 900 * 0.6 - 290);
+    style.zoom = "";
+    app.run("applyFloorPlanZoom(scroll, plan)");
+    assert.equal(style.zoom, 0.6);
+    controls.children[1].click();
+    assert.ok(style.zoom * 1380 <= 320);
+    assert.equal(app.context.scroll.scrollLeft, 0);
+    assert.equal(app.context.scroll.scrollTop, 0);
+});
+
+test("cada página de Barra inicializa y actualiza solamente sus paneles", async () => {
+    const cases = [
+        ["preparación", ["bar-preparations", "bar-retirements"], ["preparaciones", "retiros"]],
+        ["mesas", ["zones", "account-overlay"], ["mesas"]],
+        ["delivery", ["delivery-panel"], ["delivery"]],
+        ["turnos", ["shift-panel"], ["turno"]],
+        ["recaudación", ["shift-panel", "bar-revenue-close"], ["turno"]],
+    ];
+    for (const [page, ids, expected] of cases) {
+        const app = createApp();
+        const present = new Set(["logout-button", ...ids]);
+        const original = app.document.getElementById;
+        app.document.getElementById = (id) => present.has(id) || id.endsWith("-list")
+            ? Object.assign(original(id), { addEventListener() {} }) : null;
+        app.document.body = { dataset: { page: "mesas" } };
+        app.document.visibilityState = "visible";
+        if (present.has("account-overlay")) app.document.getElementById("account-overlay").hidden = true;
+        app.context.calls = [];
+        app.context.window.setInterval = () => { app.context.calls.push("intervalo"); return 1; };
+        app.run(`
+            loadCurrentUser = async () => { currentUser = { id: 1, rol: "BARRA" }; return currentUser; };
+            restoreUncertainOrderMesas = restoreUncertainCancellationRequests =
+                restoreUncertainAccountPayments = () => "";
+            initializeCancellationNotifications = initializeOrderForm =
+                initializeShiftPanel = initializeRevenueClosePanel = () => {};
+            initializeDelivery = () => {};
+            loadTables = async () => { calls.push("mesas"); return true; };
+            loadShiftStatus = async () => { calls.push("turno"); return true; };
+            loadDeliveryAccounts = async () => { calls.push("delivery"); return true; };
+            loadBarPreparations = async () => { calls.push("preparaciones"); return true; };
+            loadBarRetirements = async () => { calls.push("retiros"); return true; };
+            refreshCancellationNotifications = async () => true;
+        `);
+        await app.run("initializeOperationalPage()");
+        app.context.calls.length = 0;
+        await app.run("refreshOperationalData()");
+        assert.deepEqual([...app.context.calls].sort(), [...expected].sort(), page);
+        app.context.calls.length = 0;
+        app.run("startOperationalRefresh()");
+        assert.deepEqual(app.context.calls, [], `${page}: no crear intervalos duplicados`);
+    }
+});
+
+test("turnos y recaudación muestran el turno sin requerir el formulario de la otra página", () => {
+    for (const missing of ["shift-close", "shift-open-form"]) {
+        const app = createApp();
+        const original = app.document.getElementById;
+        app.document.getElementById = (id) => id === missing ? null : original(id);
+        app.context.turno = {
+            id: 1, tipo_turno: "TURNO_1", fecha_apertura: "2026-01-01T12:00:00Z",
+            importe_inicial_caja: "0.00", abierto_por_nombre: "Barra",
+        };
+        app.run("loadShiftClose = () => {}; renderShift({abierto: true, turno})");
+        assert.equal(app.document.getElementById("shift-status").textContent, "Turno abierto");
+    }
+});
 
 test("refresco silencioso conserva datos, evita consultas simultáneas y muestra errores", async () => {
     const { context, document, run, advance } = createApp();

@@ -57,12 +57,14 @@ class DetallePedidoSerializer(serializers.ModelSerializer):
         ]
 
 
-def crear_pedido_para_cuenta(cuenta, mesa, detalles_data, usuario):
+def crear_pedido_para_cuenta(
+    cuenta, mesa, detalles_data, usuario, *, clave_idempotencia_delivery=None,
+):
     if cuenta.estado != Cuenta.Estado.ABIERTA:
         raise serializers.ValidationError(
             {"cuenta": "No se pueden agregar pedidos a una cuenta cerrada."}
         )
-    if cuenta.mesa_id != mesa.pk:
+    if cuenta.mesa_id != (mesa.pk if mesa else None):
         raise serializers.ValidationError(
             {"mesa": "La mesa no coincide con la cuenta indicada."}
         )
@@ -105,12 +107,19 @@ def crear_pedido_para_cuenta(cuenta, mesa, detalles_data, usuario):
             }
         )
 
+    sectores_ids = {item["producto"].sector_destino_id for item in detalles_data}
+    list(
+        Sector.objects.select_for_update()
+        .filter(pk__in=sectores_ids).order_by("pk")
+    )
+
     responsable = cuenta.mozo_responsable
     pedido = Pedido.objects.create(
         mesa=mesa,
         cuenta=cuenta,
         mozo=responsable,
         creado_por=usuario,
+        clave_idempotencia_delivery=clave_idempotencia_delivery,
     )
 
     for detalle_data in detalles_data:
@@ -133,7 +142,7 @@ def crear_pedido_para_cuenta(cuenta, mesa, detalles_data, usuario):
         ]
     )
 
-    if usuario.rol == User.Rol.BARRA:
+    if usuario.rol == User.Rol.BARRA and cuenta.tipo == Cuenta.Tipo.SALON:
         AvisoCargaBarra.objects.create(
             pedido=pedido,
             destinatario=responsable,
@@ -278,6 +287,44 @@ class PedidoPorMesaSerializer(serializers.Serializer):
 
     def to_representation(self, instance):
         return PedidoSerializer(instance, context=self.context).data
+
+
+class DetalleDeliveryInputSerializer(serializers.Serializer):
+    producto = serializers.IntegerField(min_value=1)
+    cantidad = serializers.IntegerField(min_value=1)
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            extras = set(data) - set(self.fields)
+            if extras:
+                raise serializers.ValidationError(
+                    {campo: "Este campo no puede ser enviado por el cliente." for campo in extras}
+                )
+        return super().to_internal_value(data)
+
+
+class PedidoDeliveryInputSerializer(serializers.Serializer):
+    clave_idempotencia = serializers.UUIDField()
+    detalles = DetalleDeliveryInputSerializer(many=True, allow_empty=False)
+
+    def validate(self, attrs):
+        extras = set(self.initial_data) - set(self.fields)
+        if extras:
+            raise serializers.ValidationError(
+                {campo: "Este campo no puede ser enviado por el cliente." for campo in extras}
+            )
+        return attrs
+
+
+class PedidoDeliverySerializer(serializers.ModelSerializer):
+    cuenta = serializers.IntegerField(source="cuenta_id", read_only=True)
+    identificacion = serializers.CharField(source="cuenta.identificacion", read_only=True)
+    detalles = DetallePedidoSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Pedido
+        fields = ["id", "cuenta", "identificacion", "creado_por", "fecha_creacion", "detalles"]
+        read_only_fields = fields
 
 
 class CuentaSerializer(serializers.ModelSerializer):
@@ -570,7 +617,7 @@ class PedidoConsumoSerializer(serializers.ModelSerializer):
 
 class CuentaConsumoSerializer(serializers.ModelSerializer):
     mesa_identificacion = serializers.CharField(
-        source="mesa.identificacion",
+        source="identificacion",
         read_only=True,
     )
     responsable = serializers.SerializerMethodField()
@@ -602,6 +649,25 @@ class CuentaConsumoSerializer(serializers.ModelSerializer):
 
     def get_total(self, cuenta):
         return total_vigente_cuenta(cuenta)
+
+
+class PedidoDeliveryConsumoSerializer(PedidoConsumoSerializer):
+    def get_agregado_por_barra(self, pedido):
+        return bool(pedido.creado_por_id and pedido.creado_por.rol == User.Rol.BARRA)
+
+
+class CuentaDeliverySerializer(serializers.ModelSerializer):
+    identificacion = serializers.CharField(read_only=True)
+    pedidos = PedidoDeliveryConsumoSerializer(many=True, read_only=True)
+    total = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Cuenta
+        fields = ["id", "identificacion", "estado", "fecha_apertura", "pedidos", "total"]
+        read_only_fields = fields
+
+    def get_total(self, cuenta):
+        return str(total_vigente_cuenta(cuenta))
 
 
 class ImportePagoCuentaInputSerializer(serializers.Serializer):
@@ -853,6 +919,7 @@ class ConfirmarCierreGeneralSerializer(serializers.Serializer):
 
 class MesaSerializer(serializers.ModelSerializer):
     identificacion = serializers.CharField(read_only=True)
+    comida_pendiente_desde = serializers.DateTimeField(read_only=True, allow_null=True)
 
     class Meta:
         model = Mesa
@@ -861,6 +928,7 @@ class MesaSerializer(serializers.ModelSerializer):
             "numero",
             "zona",
             "identificacion",
+            "comida_pendiente_desde",
         ]
         read_only_fields = fields
 
@@ -900,13 +968,15 @@ class PreparacionPedidoSectorSerializer(serializers.ModelSerializer):
     mesa = serializers.IntegerField(
         source="pedido.mesa.numero",
         read_only=True,
+        allow_null=True,
     )
     zona = serializers.CharField(
         source="pedido.mesa.zona",
         read_only=True,
+        allow_null=True,
     )
     identificacion = serializers.CharField(
-        source="pedido.mesa.identificacion",
+        source="pedido.cuenta.identificacion",
         read_only=True,
     )
     sector = serializers.CharField(
@@ -984,13 +1054,15 @@ class ControlRetiroBarraSerializer(serializers.ModelSerializer):
     mesa = serializers.IntegerField(
         source="mesa.numero",
         read_only=True,
+        allow_null=True,
     )
     zona = serializers.CharField(
         source="mesa.zona",
         read_only=True,
+        allow_null=True,
     )
     identificacion = serializers.CharField(
-        source="mesa.identificacion",
+        source="cuenta.identificacion",
         read_only=True,
     )
     pedido = serializers.IntegerField(

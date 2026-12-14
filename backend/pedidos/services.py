@@ -86,7 +86,7 @@ def resumen_cierre_general(turno):
         "cuentas_pendientes": [
             {
                 "id": cuenta.pk,
-                "mesa": cuenta.mesa.identificacion,
+                "mesa": cuenta.identificacion,
                 "mozo": (
                     cuenta.mozo_responsable.get_full_name().strip()
                     or cuenta.mozo_responsable.username

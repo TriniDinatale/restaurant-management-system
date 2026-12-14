@@ -1,0 +1,9 @@
+<nav class="barra-navigation" aria-label="Navegación de Barra">
+    <p class="barra-navigation-title">BARRA</p>
+    <a href="{% url 'web-barra-preparacion' %}"{% if pagina_barra == "preparacion" %} aria-current="page"{% endif %}>Preparación y retiros</a>
+    <a href="{% url 'web-mesas' %}"{% if pagina_barra == "mesas" %} aria-current="page"{% endif %}>Mesas</a>
+    <a href="{% url 'web-barra-delivery' %}"{% if pagina_barra == "delivery" %} aria-current="page"{% endif %}>Delivery</a>
+    <a href="{% url 'web-barra-turnos' %}"{% if pagina_barra == "turnos" %} aria-current="page"{% endif %}>Turnos</a>
+    <a href="{% url 'web-barra-recaudacion' %}"{% if pagina_barra == "recaudacion" %} aria-current="page"{% endif %}>Recaudación</a>
+    <a href="{% url 'web-cancelaciones' %}"{% if pagina_barra == "cancelaciones" %} aria-current="page"{% endif %}>Cancelaciones</a>
+</nav>

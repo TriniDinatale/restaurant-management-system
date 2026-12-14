@@ -27,6 +27,43 @@ body {
     margin: 0;
 }
 
+.barra-layout {
+    padding-left: 224px;
+}
+
+.barra-navigation {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 20;
+    display: flex;
+    width: 224px;
+    flex-direction: column;
+    gap: 4px;
+    padding: 24px 12px;
+    overflow-y: auto;
+    background: #173c35;
+    color: #fff;
+}
+
+.barra-navigation-title {
+    margin: 0 12px 18px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+}
+
+.barra-navigation a {
+    padding: 12px;
+    border-radius: 8px;
+    color: #fff;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.barra-navigation a:hover,
+.barra-navigation a[aria-current="page"] {
+    background: #326656;
+}
+
 button,
 input,
 textarea {
@@ -40,7 +77,8 @@ button {
 
 button:focus-visible,
 input:focus-visible,
-a:focus-visible {
+a:focus-visible,
+.floor-plan-scroll:focus-visible {
     outline: 3px solid #e0a83f;
     outline-offset: 3px;
 }
@@ -393,41 +431,189 @@ h2 {
     gap: 28px;
 }
 
-.zone-section {
-    min-width: 0;
+.floor-zoom-controls {
+    display: none;
 }
 
-.zone-heading {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 12px;
+.floor-plan-scroll {
+    max-height: min(78vh, 1050px);
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 12px;
 }
 
-.zone-count {
+.floor-plan {
+    position: relative;
+    width: 1380px;
+    height: 1510px;
+    background: var(--surface);
+}
+
+@media (max-width: 899px) {
+    .zones { gap: 8px; }
+    .floor-zoom-controls {
+        display: grid;
+        grid-template-columns: 44px minmax(60px, 1fr) 44px minmax(95px, 1.4fr);
+        gap: 6px;
+    }
+    .floor-zoom-button,
+    .floor-zone-select {
+        min-width: 0;
+        min-height: 44px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--ink);
+        font: inherit;
+    }
+    .floor-zoom-button { cursor: pointer; }
+    .floor-zone-select { padding: 0 6px; }
+    .floor-table .zone-table-number { font-size: var(--floor-number-size, 1.2rem); }
+}
+
+.floor-sidewalk,
+.floor-sidewalk::after {
+    position: absolute;
+    background: var(--accent);
+    pointer-events: none;
+}
+
+.floor-sidewalk {
+    left: 30px;
+    top: 25px;
+    width: 1085px;
+    height: 240px;
+    border-radius: 12px 12px 0 12px;
+}
+
+.floor-sidewalk::after {
+    content: "";
+    top: 200px;
+    right: 0;
+    width: 200px;
+    height: 1250px;
+    border-radius: 0 0 12px 12px;
+}
+
+.floor-zone {
+    position: absolute;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border: 2px solid var(--line);
+    border-radius: 12px;
+    background: var(--accent);
+    pointer-events: none;
+}
+
+.floor-zone-salon {
+    left: 30px;
+    top: 300px;
+    width: 850px;
+    height: 1175px;
+    background: var(--surface);
+}
+
+.floor-zone-vereda-a {
+    left: 30px;
+    top: 25px;
+    width: 1085px;
+    height: 240px;
+}
+
+.floor-zone-vereda-b {
+    left: 915px;
+    top: 300px;
+    width: 200px;
+    height: 1175px;
+}
+
+.floor-zone-vereda-a,
+.floor-zone-vereda-b {
+    border-color: transparent;
+    background: transparent;
+}
+
+.floor-zone-calle-san-martin {
+    left: 1160px;
+    top: 300px;
+    width: 200px;
+    height: 1175px;
+}
+
+.floor-zone-label {
+    display: inline;
+    margin: 0;
+    font-size: 1rem;
+}
+
+.floor-zone-count {
+    margin-left: 8px;
     color: var(--muted);
-    font-size: 0.88rem;
+    font-size: 0.8rem;
 }
 
-.zone-table-list {
+.floor-reference {
+    position: absolute;
+    padding: 5px 8px;
+    border: 1px dashed var(--line);
+    border-radius: 6px;
+    color: var(--muted);
+    background: var(--surface);
+    font-size: 0.8rem;
+    pointer-events: none;
+}
+
+.floor-stage {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(125px, 1fr));
-    gap: 10px;
+    width: 180px;
+    height: 240px;
+    place-items: center;
+    background: var(--canvas);
+}
+
+.zone-table-button.floor-table {
+    position: absolute;
+    width: 80px;
+    height: 80px;
+    transform: translate(-50%, -50%);
+}
+
+@media (min-width: 900px) {
+    .floor-plan { zoom: 0.6; }
+    .floor-zone-label, .floor-table .zone-table-wait { font-size: 1.25rem; }
+    .floor-table .zone-table-number { font-size: 1.5rem; }
+}
+
+@media (min-width: 1050px) {
+    .floor-plan { zoom: 0.7; }
+}
+
+@media (min-width: 1200px) {
+    .floor-plan { zoom: 0.8; }
+}
+
+.zone-table-unplaced {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+    justify-items: center;
+    gap: 26px 16px;
+    padding-top: 16px;
 }
 
 .zone-table-button {
+    position: relative;
     display: grid;
-    min-height: 78px;
+    width: 100%;
+    max-width: 108px;
+    aspect-ratio: 1;
     align-content: center;
-    justify-items: start;
-    gap: 4px;
-    padding: 12px 15px;
-    border: 1px solid var(--line);
-    border-radius: 11px;
+    justify-items: center;
+    padding: 12px;
+    border: 3px solid var(--line);
+    border-radius: 50%;
     background: var(--surface);
     color: var(--ink);
-    text-align: left;
+    text-align: center;
 }
 
 .zone-table-button:hover:not(:disabled) {
@@ -443,6 +629,20 @@ h2 {
 .zone-table-number {
     font-size: 1.2rem;
     font-weight: 800;
+}
+
+.zone-table-wait {
+    position: absolute;
+    top: -15px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: var(--primary);
+    color: #fff;
+    font-size: 0.75rem;
+    font-weight: 700;
+    white-space: nowrap;
 }
 
 .table-card-heading {
@@ -1235,6 +1435,7 @@ h2 {
     overflow-wrap: anywhere;
 }
 
+#shift-close[hidden],
 #bar-revenue-close[hidden],
 #bar-revenue-detail[hidden],
 #bar-revenue-empty[hidden],
@@ -1465,6 +1666,45 @@ h2 {
 .bar-retirement-list {
     display: grid;
     gap: 14px;
+}
+
+#delivery-detail[hidden],
+#delivery-order[hidden] {
+    display: none;
+}
+
+.delivery-panel {
+    margin-top: 24px;
+}
+
+.delivery-accounts,
+.delivery-product-fields {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 10px;
+}
+
+.delivery-product-fields select,
+.delivery-product-fields input {
+    min-height: 42px;
+    min-width: 0;
+    padding: 8px;
+    border: 1px solid #b9c9c0;
+    border-radius: 8px;
+}
+
+.delivery-product-fields select {
+    flex: 1 1 200px;
+    max-width: 100%;
+}
+
+.delivery-product-fields input {
+    width: 90px;
+}
+
+.delivery-panel .account-payment {
+    max-height: none;
 }
 
 .bar-preparation-status {

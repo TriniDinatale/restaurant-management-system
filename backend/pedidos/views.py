@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, OuterRef, Q, Sum, prefetch_related_objects
+from django.db.models import Exists, OuterRef, Q, Subquery, Sum, prefetch_related_objects
 from django.db.models import Prefetch
 from django.http import Http404
 from django.shortcuts import get_object_or_404
@@ -38,6 +38,7 @@ from .serializers import (
     CierreRecaudacionMozoResumenSerializer,
     ControlRetiroBarraSerializer,
     CuentaConsumoSerializer,
+    CuentaDeliverySerializer,
     CobroCuentaCreateSerializer,
     CobroCuentaSerializer,
     CuentaSerializer,
@@ -45,6 +46,10 @@ from .serializers import (
     MesaSerializer,
     PedidoSerializer,
     PedidoPorMesaSerializer,
+    PedidoDeliveryInputSerializer,
+    PedidoDeliverySerializer,
+    DetallePedidoSerializer,
+    crear_pedido_para_cuenta,
     PreparacionPedidoSectorSerializer,
     TransicionPreparacionSerializer,
     ResolverCancelacionSerializer,
@@ -511,7 +516,29 @@ class PedidoPorMesaCreateView(generics.CreateAPIView):
 class MesaListView(generics.ListAPIView):
     serializer_class = MesaSerializer
     permission_classes = [IsMozoOrBarra]
-    queryset = Mesa.objects.all().order_by("zona", "numero")
+
+    def get_queryset(self):
+        pedidos_pendientes = (
+            Pedido.objects.filter(
+                mesa_id=OuterRef("pk"),
+                cuenta__tipo=Cuenta.Tipo.SALON,
+                cuenta__estado=Cuenta.Estado.ABIERTA,
+            )
+            .annotate(
+                comida_vigente=detalles_vigentes_exist(
+                    en_pedido="pk",
+                    en_sector=None,
+                    sectores={Sector.Nombre.PIZZA, Sector.Nombre.PLATOS},
+                ),
+            )
+            .filter(comida_vigente=True)
+            .exclude(avisos_retiro__origen=AvisoRetiro.Origen.COCINA)
+            .order_by("fecha_creacion", "pk")
+            .values("fecha_creacion")[:1]
+        )
+        return Mesa.objects.annotate(
+            comida_pendiente_desde=Subquery(pedidos_pendientes),
+        ).order_by("zona", "numero")
 
 
 class CuentaListCreateView(generics.ListCreateAPIView):
@@ -519,7 +546,7 @@ class CuentaListCreateView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         return (
-            Cuenta.objects.filter(estado=Cuenta.Estado.ABIERTA)
+            Cuenta.objects.filter(estado=Cuenta.Estado.ABIERTA, tipo=Cuenta.Tipo.SALON)
             .select_related("mesa", "mozo_responsable")
         )
 
@@ -536,7 +563,7 @@ class CuentaConsumoView(generics.RetrieveAPIView):
 
     def get_queryset(self):
         return (
-            Cuenta.objects.filter(estado=Cuenta.Estado.ABIERTA)
+            Cuenta.objects.filter(estado=Cuenta.Estado.ABIERTA, tipo=Cuenta.Tipo.SALON)
             .select_related("mesa", "mozo_responsable")
         )
 
@@ -562,9 +589,177 @@ class CuentaConsumoView(generics.RetrieveAPIView):
         return cuenta
 
 
+class DeliveryNoDisponible(APIException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_detail = "El usuario técnico de Delivery no está configurado correctamente."
+    default_code = "delivery_no_disponible"
+
+
+def usuario_tecnico_delivery():
+    tecnico = User.objects.filter(
+        es_delivery=True, rol=User.Rol.MOZO, is_active=False,
+        is_staff=False, is_superuser=False, sector__nombre=Sector.Nombre.SALON,
+    ).first()
+    if tecnico is None or tecnico.has_usable_password():
+        raise DeliveryNoDisponible()
+    return tecnico
+
+
+class CuentasDeliveryView(generics.ListCreateAPIView):
+    permission_classes = [IsBarraSector]
+    serializer_class = CuentaDeliverySerializer
+
+    def get_queryset(self):
+        return cuentas_delivery_abiertas()
+
+    def post(self, request, *args, **kwargs):
+        return registrar_pedido_delivery(request)
+
+
+class CuentaDeliveryDetalleView(generics.RetrieveAPIView):
+    permission_classes = [IsBarraSector]
+    serializer_class = CuentaDeliverySerializer
+    queryset = Cuenta.objects.none()
+
+    def get_queryset(self):
+        return cuentas_delivery_abiertas()
+
+
+class PedidoDeliveryCreateView(generics.GenericAPIView):
+    permission_classes = [IsBarraSector]
+    serializer_class = PedidoDeliveryInputSerializer
+
+    def post(self, request, *args, **kwargs):
+        return registrar_pedido_delivery(request, cuenta_id=kwargs["pk"])
+
+
+def cuentas_delivery_abiertas():
+    return (
+        Cuenta.objects.filter(tipo=Cuenta.Tipo.DELIVERY, estado=Cuenta.Estado.ABIERTA)
+        .select_related("mozo_responsable")
+        .prefetch_related(
+            "pedidos__creado_por", "pedidos__mozo", "pedidos__aviso_carga_barra",
+            "pedidos__detalles__producto", "pedidos__detalles__sector_destino",
+            "pedidos__detalles__solicitudes_cancelacion__solicitante",
+            "pedidos__detalles__solicitudes_cancelacion__resuelto_por",
+            "pedidos__avisos_retiro",
+        )
+        .order_by("-fecha_apertura", "-pk")
+    )
+
+
+def registrar_pedido_delivery(request, *, cuenta_id=None):
+    serializer = PedidoDeliveryInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    datos = serializer.validated_data
+
+    def existente():
+        pedido = (
+            Pedido.objects.filter(clave_idempotencia_delivery=datos["clave_idempotencia"])
+            .select_related("cuenta")
+            .prefetch_related("detalles")
+            .first()
+        )
+        if pedido is None:
+            return None
+        primer_pedido_id = (
+            Pedido.objects.filter(cuenta_id=pedido.cuenta_id)
+            .order_by("pk").values_list("pk", flat=True).first()
+        )
+        detalles = [
+            {"producto": detalle.producto_id, "cantidad": detalle.cantidad}
+            for detalle in sorted(pedido.detalles.all(), key=lambda item: item.pk)
+        ]
+        if (
+            pedido.cuenta.tipo != Cuenta.Tipo.DELIVERY
+            or pedido.creado_por_id != request.user.pk
+            or (cuenta_id is None and pedido.pk != primer_pedido_id)
+            or (cuenta_id is not None and (
+                pedido.cuenta_id != cuenta_id or pedido.pk == primer_pedido_id
+            ))
+            or detalles != datos["detalles"]
+        ):
+            raise IdempotencyKeyConflict()
+        return pedido
+
+    pedido = existente()
+    if pedido is not None:
+        return Response(PedidoDeliverySerializer(pedido).data, status=status.HTTP_200_OK)
+
+    with transaction.atomic():
+        cuenta = None
+        if cuenta_id is not None:
+            cuenta = get_object_or_404(
+                Cuenta.objects.select_for_update(of=("self",)),
+                pk=cuenta_id, tipo=Cuenta.Tipo.DELIVERY, estado=Cuenta.Estado.ABIERTA,
+            )
+        turno = turno_abierto_bloqueado()
+        pedido = existente()
+        if pedido is not None:
+            return Response(PedidoDeliverySerializer(pedido).data, status=status.HTTP_200_OK)
+        if turno is None:
+            raise CierreRecaudacionAPIConflict("No hay un turno abierto.")
+        tecnico = usuario_tecnico_delivery()
+        if cuenta is not None and cuenta.mozo_responsable_id != tecnico.pk:
+            raise DeliveryNoDisponible()
+        try:
+            validar_mozo_sin_cierre(turno, tecnico.pk)
+        except CierreRecaudacionConflict as exc:
+            raise CierreRecaudacionAPIConflict(exc.messages[0]) from exc
+
+        detalles = DetallePedidoSerializer(data=datos["detalles"], many=True)
+        detalles.is_valid(raise_exception=True)
+        if cuenta is None:
+            cuenta = Cuenta.objects.create(
+                tipo=Cuenta.Tipo.DELIVERY, mozo_responsable=tecnico,
+            )
+        pedido = crear_pedido_para_cuenta(
+            cuenta, None, detalles.validated_data, request.user,
+            clave_idempotencia_delivery=datos["clave_idempotencia"],
+        )
+
+    return Response(PedidoDeliverySerializer(pedido).data, status=status.HTTP_201_CREATED)
+
+
 class CobrarCuentaView(generics.GenericAPIView):
     permission_classes = [IsMozo]
     serializer_class = CobroCuentaCreateSerializer
+
+    def autorizar_cobro_existente(self, cobro):
+        if cobro.mozo_id != self.request.user.pk:
+            self.permission_denied(self.request)
+
+    def bloquear_mesa(self, cuenta_id):
+        mesa_id = (
+            Cuenta.objects.filter(pk=cuenta_id)
+            .values_list("mesa_id", flat=True)
+            .first()
+        )
+        if mesa_id is None:
+            raise Http404
+        get_object_or_404(Mesa.objects.select_for_update(), pk=mesa_id)
+
+    def obtener_cuenta_bloqueada(self, cuenta_id):
+        return get_object_or_404(
+            Cuenta.objects.select_for_update(of=("self",)).select_related(
+                "mozo_responsable",
+            ),
+            pk=cuenta_id, estado=Cuenta.Estado.ABIERTA,
+        )
+
+    def responsable_cobro(self, cuenta):
+        if cuenta.mozo_responsable_id is None:
+            raise serializers.ValidationError(
+                {
+                    "cuenta": (
+                        "La cuenta histórica no tiene responsable; "
+                        "debe resolverse administrativamente antes del cobro."
+                    )
+                }
+            )
+        if cuenta.mozo_responsable_id != self.request.user.pk:
+            self.permission_denied(self.request)
+        return self.request.user
 
     def obtener_existente(self, datos):
         cobro = (
@@ -575,8 +770,7 @@ class CobrarCuentaView(generics.GenericAPIView):
         )
         if cobro is None:
             return None
-        if cobro.mozo_id != self.request.user.pk:
-            self.permission_denied(self.request)
+        self.autorizar_cobro_existente(cobro)
         importes_guardados = {
             importe.medio: importe.importe for importe in cobro.importes.all()
         }
@@ -605,42 +799,18 @@ class CobrarCuentaView(generics.GenericAPIView):
 
         try:
             with transaction.atomic():
-                mesa_id = (
-                    Cuenta.objects.filter(pk=kwargs["pk"])
-                    .values_list("mesa_id", flat=True)
-                    .first()
-                )
-                if mesa_id is None:
-                    raise Http404
-                get_object_or_404(
-                    Mesa.objects.select_for_update(),
-                    pk=mesa_id,
-                )
+                self.bloquear_mesa(kwargs["pk"])
                 existente = self.obtener_existente(datos)
                 if existente is not None:
                     return existente
-                cuenta = get_object_or_404(
-                    Cuenta.objects.select_for_update(of=("self",)).select_related(
-                        "mozo_responsable",
-                    ),
-                    pk=kwargs["pk"],
-                    estado=Cuenta.Estado.ABIERTA,
-                )
-                if cuenta.mozo_responsable_id is None:
-                    raise serializers.ValidationError(
-                        {
-                            "cuenta": (
-                                "La cuenta histórica no tiene responsable; "
-                                "debe resolverse administrativamente antes del cobro."
-                            )
-                        }
-                    )
-                if cuenta.mozo_responsable_id != request.user.pk:
-                    self.permission_denied(request)
+                cuenta = self.obtener_cuenta_bloqueada(kwargs["pk"])
+                responsable = self.responsable_cobro(cuenta)
 
                 existente = self.obtener_existente(datos)
                 if existente is not None:
                     return existente
+                if cuenta.estado != Cuenta.Estado.ABIERTA:
+                    raise Http404
 
                 if SolicitudCancelacionDetalle.objects.filter(
                     detalle__pedido__cuenta=cuenta,
@@ -690,13 +860,13 @@ class CobrarCuentaView(generics.GenericAPIView):
                         "el turno antes de cobrar."
                     )
                 try:
-                    validar_mozo_sin_cierre(turno, request.user.pk)
+                    validar_mozo_sin_cierre(turno, responsable.pk)
                 except CierreRecaudacionConflict as exc:
                     raise CuentaCobroConflict(exc.messages[0]) from exc
 
                 cobro = CobroCuenta.objects.create(
                     cuenta=cuenta,
-                    mozo=request.user,
+                    mozo=responsable,
                     turno=turno,
                     total_cobrado=total_actual,
                     total_esperado=datos["total_esperado"],
@@ -728,6 +898,32 @@ class CobrarCuentaView(generics.GenericAPIView):
             datos_respuesta,
             status=status.HTTP_201_CREATED,
         )
+
+
+class CobrarCuentaDeliveryView(CobrarCuentaView):
+    permission_classes = [IsBarraSector]
+
+    def autorizar_cobro_existente(self, cobro):
+        responsable = self.responsable_cobro(cobro.cuenta)
+        if cobro.mozo_id != responsable.pk:
+            raise DeliveryNoDisponible()
+
+    def bloquear_mesa(self, cuenta_id):
+        pass
+
+    def obtener_cuenta_bloqueada(self, cuenta_id):
+        return get_object_or_404(
+            Cuenta.objects.select_for_update(of=("self",)).select_related("mozo_responsable"),
+            pk=cuenta_id, tipo=Cuenta.Tipo.DELIVERY,
+        )
+
+    def responsable_cobro(self, cuenta):
+        if cuenta.tipo != Cuenta.Tipo.DELIVERY:
+            self.permission_denied(self.request)
+        tecnico = usuario_tecnico_delivery()
+        if cuenta.mozo_responsable_id != tecnico.pk:
+            raise DeliveryNoDisponible()
+        return tecnico
 
 
 class SolicitudCancelacionCreateView(generics.GenericAPIView):
@@ -1111,6 +1307,7 @@ class PreparacionSectorMixin:
             .select_related(
                 "pedido",
                 "pedido__mesa",
+                "pedido__cuenta",
                 "sector",
             )
             .prefetch_related(
@@ -1221,7 +1418,7 @@ class ControlRetiroBarraListView(generics.ListAPIView):
             .exclude(
                 avisos_retiro__origen=AvisoRetiro.Origen.COCINA,
             )
-            .select_related("mesa", "mozo")
+            .select_related("mesa", "mozo", "cuenta")
             .prefetch_related(
                 Prefetch(
                     "detalles",

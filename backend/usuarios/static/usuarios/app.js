@@ -35,9 +35,76 @@ const API = {
 };
 
 const ZONES = [
-    ["SALON", "Salón"],
-    ["VEREDA_A", "Vereda A"],
-    ["VEREDA_B", "Vereda B"],
+    ["SALON", "Salón interior"],
+    ["VEREDA_A", "Vereda Alem"],
+    ["VEREDA_B", "Vereda San Martín"],
+    ["CALLE_SAN_MARTIN", "Calle San Martín"],
+];
+
+const TABLE_LAYOUT = {
+    SALON: {
+        1: { x: 110, y: 395 },
+        2: { x: 230, y: 395 }, 3: { x: 230, y: 495 },
+        4: { x: 230, y: 595 }, 5: { x: 230, y: 695 }, 6: { x: 230, y: 795 },
+        7: { x: 330, y: 395 }, 8: { x: 330, y: 495 },
+        9: { x: 330, y: 595 }, 10: { x: 330, y: 695 }, 11: { x: 330, y: 795 },
+        12: { x: 430, y: 395 }, 13: { x: 430, y: 495 },
+        14: { x: 430, y: 595 }, 15: { x: 430, y: 695 }, 16: { x: 430, y: 795 },
+        17: { x: 530, y: 395 }, 18: { x: 530, y: 495 },
+        19: { x: 530, y: 595 }, 20: { x: 530, y: 695 }, 21: { x: 530, y: 795 },
+        22: { x: 630, y: 395 },
+        23: { x: 710, y: 495 }, 24: { x: 810, y: 495 },
+        25: { x: 710, y: 595 }, 26: { x: 810, y: 595 },
+        37: { x: 540, y: 1055 }, 34: { x: 640, y: 1055 },
+        31: { x: 740, y: 1055 }, 27: { x: 840, y: 1055 },
+        38: { x: 540, y: 1155 }, 35: { x: 640, y: 1155 },
+        32: { x: 740, y: 1155 }, 28: { x: 840, y: 1155 },
+        39: { x: 540, y: 1255 }, 36: { x: 640, y: 1255 },
+        33: { x: 740, y: 1255 }, 29: { x: 840, y: 1255 },
+        30: { x: 840, y: 1355 },
+    },
+    VEREDA_A: {
+        1: { x: 100, y: 205 }, 2: { x: 200, y: 205 },
+        3: { x: 300, y: 205 }, 4: { x: 400, y: 205 },
+        5: { x: 500, y: 205 }, 6: { x: 600, y: 205 }, 7: { x: 700, y: 205 },
+        8: { x: 130, y: 105 }, 9: { x: 230, y: 105 },
+        10: { x: 330, y: 105 }, 11: { x: 430, y: 105 },
+        12: { x: 530, y: 105 }, 13: { x: 630, y: 105 }, 14: { x: 1065, y: 105 },
+        15: { x: 965, y: 205 }, 16: { x: 1065, y: 205 },
+    },
+    VEREDA_B: {
+        1: { x: 965, y: 420 }, 2: { x: 965, y: 520 },
+        3: { x: 965, y: 620 }, 4: { x: 965, y: 720 },
+        5: { x: 965, y: 820 }, 6: { x: 965, y: 1030 },
+        7: { x: 965, y: 1130 }, 8: { x: 965, y: 1230 },
+        9: { x: 965, y: 1330 }, 10: { x: 965, y: 1430 },
+        11: { x: 1065, y: 420 }, 12: { x: 1065, y: 520 },
+        13: { x: 1065, y: 620 }, 14: { x: 1065, y: 720 },
+        15: { x: 1065, y: 820 }, 16: { x: 1065, y: 1030 },
+        17: { x: 1065, y: 1130 }, 18: { x: 1065, y: 1230 },
+        19: { x: 1065, y: 1330 }, 20: { x: 1065, y: 1430 },
+    },
+    CALLE_SAN_MARTIN: {
+        1: { x: 1210, y: 520 }, 3: { x: 1210, y: 620 },
+        5: { x: 1210, y: 720 }, 7: { x: 1210, y: 820 },
+        9: { x: 1210, y: 920 }, 11: { x: 1210, y: 1020 },
+        13: { x: 1210, y: 1120 },
+        2: { x: 1310, y: 520 }, 4: { x: 1310, y: 620 },
+        6: { x: 1310, y: 720 }, 8: { x: 1310, y: 820 },
+        10: { x: 1310, y: 920 }, 12: { x: 1310, y: 1020 },
+        14: { x: 1310, y: 1120 },
+    },
+};
+
+const PLAN_REFERENCES = [
+    ["Esquina", 940, 35],
+    ["Puerta A", 45, 250],
+    ["Puerta B", 850, 270],
+    ["Puerta C", 935, 930],
+    ["Caja", 185, 1355],
+    ["Escalera ↑", 45, 450],
+    ["Columna", 580, 690],
+    ["Escenario", 680, 690, "floor-stage"],
 ];
 
 const ROLE_LABELS = {
@@ -107,6 +174,7 @@ const panelMessageTimers = new Map();
 
 let csrfToken = "";
 let currentUser = null;
+let floorPlanZoom = null;
 let orderContext = null;
 let orderProducts = [];
 let selectedProducts = new Map();
@@ -526,7 +594,7 @@ function makeElement(tag, className, text) {
 function captureListView(container) {
     const focused = container.contains(document.activeElement)
         ? document.activeElement.closest(
-            "[data-preparation-id], [data-order-id], [data-request-id], [data-notice-id], [data-table-id]",
+            "[data-preparation-id], [data-order-id], [data-request-id], [data-notice-id], [data-table-id], [data-delivery-id], [data-floor-control]",
         )
         : null;
     const focusAttribute = focused
@@ -668,6 +736,19 @@ function renderTableButton(mesa, cuenta) {
     const button = makeElement("button", "zone-table-button");
     button.type = "button";
     button.append(makeElement("span", "zone-table-number", String(mesa.numero)));
+    if (mesa.comida_pendiente_desde) {
+        const since = Date.parse(mesa.comida_pendiente_desde);
+        if (Number.isFinite(since)) {
+            const wait = makeElement("span", "zone-table-wait");
+            wait.dataset.foodSince = String(since);
+            wait.id = `table-wait-${mesa.id}`;
+            button.setAttribute("aria-describedby", wait.id);
+            updateTableWait(wait);
+            button.append(wait);
+        } else {
+            console.error("Fecha de comida pendiente inválida para la mesa", mesa.id);
+        }
+    }
     const uncertain = uncertainOrderAccounts.has(mesa.id);
     const uncertainPayment = [...uncertainAccountPayments.entries()]
         .find(([, operation]) => operation.mesa_id === mesa.id);
@@ -700,6 +781,18 @@ function renderTableButton(mesa, cuenta) {
         });
     }
     return button;
+}
+
+function updateTableWait(wait) {
+    const minutes = Math.max(0, Math.floor((Date.now() - Number(wait.dataset.foodSince)) / 60000));
+    wait.textContent = `${minutes} min`;
+    wait.setAttribute("aria-label", `Comida pendiente hace ${minutes} minutos`);
+}
+
+function updateTableWaitTimes() {
+    const container = document.getElementById("zones");
+    if (!container) return;
+    container.querySelectorAll(".zone-table-wait").forEach(updateTableWait);
 }
 
 function formatMoney(value) {
@@ -2155,15 +2248,111 @@ async function submitOrder() {
     await refreshAccountAfterOrder(mesa);
 }
 
+function applyFloorPlanZoom(scroll, plan) {
+    if (!(window.innerWidth < 900)) {
+        plan.style.zoom = "";
+        plan.style.removeProperty("--floor-number-size");
+        return;
+    }
+    const maxHeight = parseFloat(window.getComputedStyle(scroll).maxHeight) - 20;
+    const pageTop = scroll.getBoundingClientRect().top + window.scrollY;
+    const availableHeight = Math.min(maxHeight, Math.max(140, window.innerHeight - pageTop - 16));
+    const fit = Math.min(1, (scroll.clientWidth - 2) / 1380, availableHeight / 1510);
+    const zoom = floorPlanZoom === null ? fit : Math.max(fit, floorPlanZoom);
+    plan.style.zoom = zoom;
+    plan.style.setProperty("--floor-number-size", `${Math.min(52, 12 / zoom)}px`);
+}
+
+function resizeFloorPlan() {
+    const scroll = document.querySelector("#zones .floor-plan-scroll");
+    if (!scroll) return;
+    const plan = scroll.querySelector(".floor-plan");
+    applyFloorPlanZoom(scroll, plan);
+    if (floorPlanZoom === null) {
+        scroll.scrollLeft = 0;
+        scroll.scrollTop = 0;
+    }
+}
+
+function createFloorPlanControls(container) {
+    const controls = makeElement("div", "floor-zoom-controls");
+    const button = (text, label, name, onClick) => {
+        const element = makeElement("button", "floor-zoom-button", text);
+        element.type = "button";
+        element.setAttribute("aria-label", label);
+        element.setAttribute("data-floor-control", name);
+        element.addEventListener("click", onClick);
+        controls.append(element);
+    };
+    const zoomTo = (zoom, center) => {
+        const scroll = container.querySelector(".floor-plan-scroll");
+        const plan = scroll.querySelector(".floor-plan");
+        const previousZoom = parseFloat(plan.style.zoom);
+        const x = center ? center.x : (scroll.scrollLeft + scroll.clientWidth / 2) / previousZoom;
+        const y = center ? center.y : (scroll.scrollTop + scroll.clientHeight / 2) / previousZoom;
+        floorPlanZoom = zoom;
+        applyFloorPlanZoom(scroll, plan);
+        if (zoom === null) {
+            scroll.scrollLeft = 0;
+            scroll.scrollTop = 0;
+        } else {
+            const scale = parseFloat(plan.style.zoom);
+            scroll.scrollLeft = x * scale - scroll.clientWidth / 2;
+            scroll.scrollTop = y * scale - scroll.clientHeight / 2;
+        }
+    };
+    button("−", "Reducir plano", "out", () => {
+        zoomTo(floorPlanZoom === null || floorPlanZoom <= 0.6
+            ? null : Math.max(0.6, floorPlanZoom / 1.35));
+    });
+    button("Ver todo", "Ver todo el plano", "fit", () => zoomTo(null));
+    button("+", "Ampliar plano", "in", () => {
+        zoomTo(floorPlanZoom === null ? 0.6 : Math.min(1, floorPlanZoom * 1.35));
+    });
+    const select = makeElement("select", "floor-zone-select");
+    select.setAttribute("aria-label", "Acercar una zona del plano");
+    select.setAttribute("data-floor-control", "zone");
+    for (const [value, label] of [
+        ["", "Ir a zona"], ["SALON", "Salón"], ["VEREDA_A", "Vereda Alem"],
+        ["VEREDA_B", "Vereda San Martín"], ["CALLE_SAN_MARTIN", "Calle San Martín"],
+    ]) {
+        const option = makeElement("option", "", label);
+        option.value = value;
+        select.append(option);
+    }
+    const centers = {
+        SALON: { x: 450, y: 800 }, VEREDA_A: { x: 650, y: 135 },
+        VEREDA_B: { x: 1015, y: 900 }, CALLE_SAN_MARTIN: { x: 1260, y: 820 },
+    };
+    select.addEventListener("change", () => {
+        if (centers[select.value]) zoomTo(0.6, centers[select.value]);
+        select.value = "";
+    });
+    controls.append(select);
+    return controls;
+}
+
 function renderTables(mesas, cuentas) {
     const container = document.getElementById("zones");
     const viewState = captureListView(container);
-    container.replaceChildren();
+    const previousControls = container.querySelector(".floor-zoom-controls");
+    const previousScroll = container.querySelector(".floor-plan-scroll");
+    const scrollLeft = previousScroll ? previousScroll.scrollLeft : 0;
+    const scrollTop = previousScroll ? previousScroll.scrollTop : 0;
+    const scrollFocused = previousScroll && document.activeElement === previousScroll;
     if (mesas.length === 0) {
+        container.replaceChildren();
         container.append(makeElement("p", "empty-zone", "Todavía no hay mesas configuradas."));
         document.getElementById("loading-message").hidden = true;
         restoreListView(container, viewState);
         return;
+    }
+    if (previousControls) {
+        for (const child of [...container.children]) {
+            if (child !== previousControls) child.remove();
+        }
+    } else {
+        container.replaceChildren();
     }
     const accountsByTable = new Map(
         cuentas
@@ -2173,40 +2362,57 @@ function renderTables(mesas, cuentas) {
             ))
             .map((cuenta) => [cuenta.mesa, cuenta]),
     );
-    const knownZones = new Map(ZONES);
-    const zoneKeys = [...ZONES.map(([key]) => key)];
-    for (const mesa of mesas) {
-        if (!knownZones.has(mesa.zona)) {
-            knownZones.set(mesa.zona, mesa.zona);
-            zoneKeys.push(mesa.zona);
-        }
-    }
-
-    for (const zone of zoneKeys) {
-        const zoneTables = mesas
-            .filter((mesa) => mesa.zona === zone)
-            .sort((left, right) => left.numero - right.numero);
-        if (!zoneTables.length) continue;
-        const section = makeElement("section", "zone-section");
-        const heading = makeElement("div", "zone-heading");
-        heading.append(makeElement("h2", "", knownZones.get(zone)));
-        heading.append(
-            makeElement(
-                "span",
-                "zone-count",
-                `${zoneTables.length} ${zoneTables.length === 1 ? "mesa" : "mesas"}`,
-            ),
+    const scroll = makeElement("div", "floor-plan-scroll");
+    scroll.tabIndex = 0;
+    scroll.setAttribute("role", "region");
+    scroll.setAttribute("aria-label", "Plano general de mesas");
+    const plan = makeElement("div", "floor-plan");
+    const sidewalk = makeElement("div", "floor-sidewalk");
+    sidewalk.setAttribute("aria-hidden", "true");
+    plan.append(sidewalk);
+    for (const [zone, label] of ZONES) {
+        const area = makeElement(
+            "div", `floor-zone floor-zone-${zone.toLowerCase().replaceAll("_", "-")}`,
         );
-        section.append(heading);
-        const grid = makeElement("div", "zone-table-list");
-        for (const mesa of zoneTables) {
-            grid.append(renderTableButton(mesa, accountsByTable.get(mesa.id)));
-        }
-        section.append(grid);
-        container.append(section);
+        const count = mesas.filter((mesa) => mesa.zona === zone).length;
+        area.append(makeElement("h2", "floor-zone-label", label));
+        area.append(makeElement("span", "floor-zone-count", `${count} ${count === 1 ? "mesa" : "mesas"}`));
+        plan.append(area);
     }
+    for (const [label, x, y, extraClass] of PLAN_REFERENCES) {
+        const reference = makeElement(
+            "span", extraClass ? `floor-reference ${extraClass}` : "floor-reference", label,
+        );
+        reference.style.left = `${x}px`;
+        reference.style.top = `${y}px`;
+        plan.append(reference);
+    }
+    const unplaced = makeElement("div", "zone-table-unplaced");
+    for (const mesa of mesas) {
+        const button = renderTableButton(mesa, accountsByTable.get(mesa.id));
+        const position = TABLE_LAYOUT[mesa.zona] && TABLE_LAYOUT[mesa.zona][mesa.numero];
+        if (position) {
+            button.className += " floor-table";
+            button.style.left = `${position.x}px`;
+            button.style.top = `${position.y}px`;
+            plan.append(button);
+        } else {
+            unplaced.append(button);
+        }
+    }
+    scroll.append(plan);
+    if (!previousControls) container.append(createFloorPlanControls(container));
+    container.append(scroll);
     document.getElementById("loading-message").hidden = true;
+    applyFloorPlanZoom(scroll, plan);
+    scroll.scrollLeft = scrollLeft;
+    scroll.scrollTop = scrollTop;
+    if (unplaced.childElementCount) {
+        container.append(makeElement("p", "", "Mesas sin posición configurada"));
+        container.append(unplaced);
+    }
     restoreListView(container, viewState);
+    if (scrollFocused) scroll.focus({ preventScroll: true });
 }
 
 async function loadTables(silent = false) {
@@ -2315,8 +2521,10 @@ function renderBarPreparations(preparations) {
         card.append(makeElement(
             "p",
             "",
-            preparation.identificacion
-                || `${zoneLabels[preparation.zona] || preparation.zona} · Mesa ${preparation.mesa}`,
+            `${preparation.mesa === null ? "DELIVERY" : "SALÓN"} · ${
+                preparation.identificacion
+                || `${zoneLabels[preparation.zona] || preparation.zona} · Mesa ${preparation.mesa}`
+            }`,
         ));
         card.append(makeElement("h4", "", "Productos de Barra"));
         const products = makeElement("ul", "bar-retirement-products");
@@ -2431,8 +2639,9 @@ function renderBarRetirements(requests) {
         const header = makeElement("header", "cancellation-card-header");
         header.append(makeElement("h3", "", `Pedido #${request.pedido}`));
         card.append(header);
-        card.append(makeElement("p", "", request.identificacion));
-        card.append(makeElement("p", "", `Mozo: ${request.mozo_nombre}`));
+        card.append(makeElement("p", "", `${request.mesa === null ? "DELIVERY" : "SALÓN"} · ${request.identificacion}`));
+        if (request.mesa !== null) card.append(makeElement("p", "", `Mozo: ${request.mozo_nombre}`));
+        card.append(makeElement("p", "", "Pendiente de recepción"));
         card.append(makeElement("h4", "", "Productos de Cocina"));
         const products = makeElement("ul", "bar-retirement-products");
         for (const product of request.productos_cocina || []) {
@@ -2509,7 +2718,7 @@ async function confirmBarRetirement(button) {
         await fetchApi(API.confirmarRetiroBarra(pedidoId), { method: "POST" });
         const [retirementsUpdated, preparationsUpdated] = await Promise.all([
             loadBarRetirements(
-                "Recepción de Cocina confirmada y mozo notificado.",
+                "Recepción de Cocina confirmada.",
                 false,
                 10000,
             ),
@@ -3064,13 +3273,21 @@ function refreshOperationalData(immediate = false, forceAccountId = null, succes
                 const tasks = [];
                 const page = document.body.dataset.page;
                 if (page === "mesas") {
-                    tasks.push(loadTables(true));
+                    if (document.getElementById("zones")) {
+                        tasks.push(loadTables(true));
+                    }
                     if (document.getElementById("shift-panel")) {
                         tasks.push(loadShiftStatus(true));
                     }
                     if (currentUser.rol === "BARRA") {
-                        tasks.push(loadBarPreparations("", true));
-                        tasks.push(loadBarRetirements("", true));
+                        if (document.getElementById("bar-preparations")) {
+                            tasks.push(loadBarPreparations("", true));
+                            tasks.push(loadBarRetirements("", true));
+                        }
+                        if (typeof loadDeliveryAccounts === "function"
+                            && document.getElementById("delivery-panel")) {
+                            tasks.push(loadDeliveryAccounts());
+                        }
                     }
                     const accountOverlay = document.getElementById(
                         "account-overlay",
@@ -3130,7 +3347,10 @@ function refreshOperationalData(immediate = false, forceAccountId = null, succes
 function startOperationalRefresh() {
     if (operationalRefreshTimer !== null) return;
     operationalRefreshTimer = window.setInterval(
-        () => refreshOperationalData(),
+        () => {
+            updateTableWaitTimes();
+            refreshOperationalData();
+        },
         5000,
     );
     document.addEventListener("visibilitychange", () => {
@@ -3241,18 +3461,20 @@ function setShiftMessage(text, isError = false) {
 function renderShift(data) {
     const turno = data && data.abierto ? data.turno : null;
     const status = document.getElementById("shift-status");
+    const form = document.getElementById("shift-open-form");
+    const close = document.getElementById("shift-close");
     status.textContent = turno ? "Turno abierto" : "Sin turno abierto";
     status.classList.toggle("shift-badge-open", Boolean(turno));
-    document.getElementById("shift-open-form").hidden = Boolean(turno);
+    if (form) form.hidden = Boolean(turno);
     document.getElementById("shift-current").hidden = !turno;
-    document.getElementById("shift-close").hidden = !turno;
+    if (close) close.hidden = !turno;
     const newId = turno ? turno.id : null;
     if (newId !== shiftCloseTurnId) {
         shiftCloseTurnId = newId;
         shiftCloseSummary = null;
         shiftCloseError = false;
         shiftCloseGeneration += 1;
-        if (newId) loadShiftClose();
+        if (newId && close) loadShiftClose();
     }
     if (!turno) return;
     document.getElementById("shift-current-type").textContent =
@@ -3422,7 +3644,8 @@ async function loadShiftStatus(silent = false) {
         const data = await fetchApi(API.turnoActual);
         const previousId = shiftCloseTurnId;
         renderShift(data);
-        if (data.abierto && previousId === shiftCloseTurnId
+        if (document.getElementById("shift-close")
+            && data.abierto && previousId === shiftCloseTurnId
             && !shiftClosePending && !shiftCloseLoading) {
             await loadShiftClose();
         }
@@ -3532,10 +3755,11 @@ async function submitShiftOpen(event) {
 }
 
 function initializeShiftPanel() {
+    if (!document.getElementById("shift-panel")) return;
     const form = document.getElementById("shift-open-form");
-    if (!form) return;
-    form.addEventListener("submit", submitShiftOpen);
-    document.getElementById("shift-close-submit").addEventListener("click", submitShiftClose);
+    if (form) form.addEventListener("submit", submitShiftOpen);
+    const close = document.getElementById("shift-close-submit");
+    if (close) close.addEventListener("click", submitShiftClose);
     loadShiftStatus();
 }
 
@@ -4275,6 +4499,7 @@ function initializeLogin() {
 
 async function initializeOperationalPage() {
     document.getElementById("logout-button").addEventListener("click", logout);
+    window.addEventListener("resize", resizeFloorPlan);
     const user = await loadCurrentUser();
     if (!user) return;
     if (document.body.dataset.page === "admin" && user.rol === "ADMINISTRADOR") {
@@ -4288,13 +4513,13 @@ async function initializeOperationalPage() {
 
     if (document.body.dataset.page === "mesas") {
         const barRetirements = document.getElementById("bar-retirements");
-        barRetirements.hidden = user.rol !== "BARRA";
+        if (barRetirements) barRetirements.hidden = user.rol !== "BARRA";
         const barPreparations = document.getElementById("bar-preparations");
-        barPreparations.hidden = user.rol !== "BARRA";
+        if (barPreparations) barPreparations.hidden = user.rol !== "BARRA";
         const barRevenueClose = document.getElementById("bar-revenue-close");
         if (barRevenueClose) barRevenueClose.hidden = user.rol !== "BARRA";
         if (user.rol === "BARRA") {
-            document.getElementById("bar-preparations-list").addEventListener(
+            if (barPreparations) document.getElementById("bar-preparations-list").addEventListener(
                 "click",
                 (event) => {
                     const button = event.target.closest(
@@ -4303,20 +4528,27 @@ async function initializeOperationalPage() {
                     if (button) transitionBarPreparation(button);
                 },
             );
-            document.getElementById("bar-retirements-list").addEventListener(
+            if (barRetirements) document.getElementById("bar-retirements-list").addEventListener(
                 "click",
                 (event) => {
                     const button = event.target.closest("button[data-order-id]");
                     if (button) confirmBarRetirement(button);
                 },
             );
-            initializeRevenueClosePanel();
+            if (barRevenueClose) initializeRevenueClosePanel();
+            if (document.getElementById("delivery-panel")) {
+                if (typeof initializeDelivery === "function") {
+                    initializeDelivery();
+                } else {
+                    showMessage("No se pudo cargar la interfaz de DELIVERY. Actualizá la página.", true);
+                }
+            }
         }
-        initializeOrderForm();
+        if (document.getElementById("account-overlay")) initializeOrderForm();
         initializeShiftPanel();
 
-        await loadTables();
-        if (user.rol === "BARRA") {
+        if (document.getElementById("zones")) await loadTables();
+        if (user.rol === "BARRA" && barPreparations && barRetirements) {
             await Promise.all([loadBarPreparations(), loadBarRetirements()]);
         }
     }
